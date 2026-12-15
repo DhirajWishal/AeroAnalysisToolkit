@@ -14,6 +14,14 @@ Open PowerShell in this directory and run one of the following commands.
 
 Each run writes a new folder under results/. An explicit --out path must be new. Each report records the settings used and identifies failed or missing solver runs. --no-library skips the additional project airfoil library comparisons. --skip-xfoil and --skip-vsp enable a faster Python-only iteration.
 
+## Spanwise loads
+
+~~~powershell
+.\.venv\Scripts\python.exe span_analysis.py --jobs 3
+~~~
+
+`span_analysis.py` uses the same flight settings and accepts the same CAD inputs. It couples the main wing and exposed V-tail in a nonlinear lifting-line calculation with NeuralFoil section polars. A vortex-lattice run on the same surfaces provides an independent load distribution. The report includes strip loads in N and N/m, surface totals, the untrimmed angle where wing-plus-tail lift equals weight, and a finer-mesh check.
+
 Edit settings.json to change airspeed, mass, atmospheric altitude, alpha sweep, STEP deflection and wing extraction stations. The initial screening point uses 16 m/s and a 3 kg reference mass from the nearby OpenFOAM case. It uses sea-level standard atmosphere and the model's native span. The ordinary default sweep covers −6° to 10° in 2° increments. Use a uniformly spaced angle sweep when VSPAERO is enabled.
 
 ## What each model produces
