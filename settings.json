@@ -1,0 +1,42 @@
+{
+  "model_folders": [
+    "Model",
+    "Models"
+  ],
+  "airfoil_folder": "../../Assets/Airfoils",
+  "wing_fit": {
+    "stations_fraction": [
+      0.2,
+      0.35,
+      0.55,
+      0.75,
+      0.93
+    ],
+    "minimum_chord_m": 0.1,
+    "aft_limit_m": 0.59,
+    "tip_fraction": 0.991
+  },
+  "speed_m_s": 16,
+  "mass_kg": 3,
+  "altitude_m": 0,
+  "n_crit": 9,
+  "alpha_deg": [
+    -6,
+    -4,
+    -2,
+    0,
+    2,
+    4,
+    6,
+    8,
+    10
+  ],
+  "xfoil": ".tools/xfoil/xfoil.exe",
+  "openvsp": ".tools/openvsp/OpenVSP-3.55.0-win64",
+  "openvsp_python": [
+    "C:\\Users\\RLG Evo\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
+  ],
+  "step_deflection_mm": 0.4,
+  "step_angular_deflection_rad": 0.6,
+  "freecad_python": "E:\\Applications\\FreeCAD 1.1\\bin\\python.exe"
+}
