@@ -11,12 +11,34 @@ import shapely
 import trimesh
 
 
+STL_UNITS = {"mm": 0.001, "cm": 0.01, "m": 1, "in": 0.0254, "ft": 0.3048}
+
+
+def body_transform(forward: str, up: str) -> np.ndarray:
+    """Map signed CAD axes into the right-handed aft/span/up convention."""
+    axes = dict(zip("xyz", np.eye(3)))
+
+    def vector(axis):
+        key = axis.lower().lstrip("+-")
+        if axis.lower() not in (key, "+" + key, "-" + key) or key not in axes:
+            raise ValueError(f"Invalid CAD axis {axis!r}. Use x, y, z, or their signed forms.")
+        return axes[key] * (-1 if axis.startswith("-") else 1)
+
+    aft = -vector(forward)
+    vertical = vector(up)
+    if np.dot(aft, vertical):
+        raise ValueError("CAD forward and up must use different axes")
+    return np.stack((aft, np.cross(vertical, aft), vertical))
+
+
 def load_mesh(path: Path, settings: dict) -> trimesh.Trimesh:
     if path.suffix.lower() == ".stl":
-        mesh_path = path
-        with mesh_path.open("rb") as source:
+        scale = STL_UNITS[settings.get("stl_units", "mm")]
+        with path.open("rb") as source:
             native = trimesh.load_mesh(source, file_type="stl", process=False)
     else:
+        # FreeCAD's tessellator exports coordinates in millimetres.
+        scale = 0.001
         step_python = Path(settings["freecad_python"])
         worker = Path(__file__).resolve().with_name("step_worker.py")
         with TemporaryDirectory(prefix="talon-step-") as temporary:
@@ -28,13 +50,11 @@ def load_mesh(path: Path, settings: dict) -> trimesh.Trimesh:
                 raise ValueError(f"STEP tessellation failed: {process.stderr.strip() or process.stdout.strip()}")
             with mesh_path.open("rb") as source:
                 native = trimesh.load_mesh(source, file_type="stl", process=False)
-    # Both the original STL and the tessellated STEP export use millimetres.
-    vertices, faces = native.vertices * 0.001, native.faces
+    vertices, faces = native.vertices * scale, native.faces
     if not len(faces) or not np.isfinite(vertices).all():
         raise ValueError(f"{path.name} has no finite triangular surface")
-    # CAD Z increases toward the nose and CAD Y points up. Reverse both Z and
-    # the span axis to preserve handedness with analysis x aft and z up.
-    body_vertices = vertices[:, [2, 0, 1]] * [-1, -1, 1]
+    transform = body_transform(settings.get("forward_axis", "z"), settings.get("up_axis", "y"))
+    body_vertices = vertices @ transform.T
     mesh = trimesh.Trimesh(body_vertices, faces, process=False)
     mesh.merge_vertices(digits_vertex=7)
     mesh.remove_unreferenced_vertices()

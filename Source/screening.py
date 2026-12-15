@@ -1,8 +1,6 @@
 """Batch CAD, section-polar and low-order 3D aerodynamic screening."""
 
-import argparse
 import csv
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -20,11 +18,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 from shapely.affinity import translate
 
-from aerodynamics import (airfoil_sweep, conditions, make_wing, normalized_foil,
-                          reference, required_lift, wing_sweep)
-from geometry import fit_main_wing, geometry_metrics, load_mesh
+from .aerodynamics import (airfoil_sweep, conditions, make_wing, normalized_foil,
+                           reference, required_lift, wing_sweep)
+from .geometry import fit_main_wing, geometry_metrics, load_mesh
 
-ROOT = Path(__file__).resolve().parent
+SOURCE = Path(__file__).resolve().parent
+ROOT = SOURCE.parent
 MODEL_SUFFIXES = {".stp", ".step", ".stl"}
 
 
@@ -38,15 +37,14 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def choose_models(inputs, config):
-    paths = inputs or [ROOT / folder for folder in config["model_folders"]]
+def choose_models(paths):
     models = set()
     for path in paths:
         if path.is_dir():
             models.update(p.resolve() for p in path.rglob("*") if p.is_file() and p.suffix.lower() in MODEL_SUFFIXES)
         elif path.is_file() and path.suffix.lower() in MODEL_SUFFIXES:
             models.add(path.resolve())
-        elif inputs:
+        else:
             raise ValueError(f"Unsupported model path {path}")
     if not models:
         raise ValueError("No STEP or STL models found")
@@ -78,7 +76,7 @@ def vspaero_sweep(out, stations, foils, refs, config, project=None, sets=(0, -1)
                 foil_files.append(filename)
             job.update(stations=stations.tolist(), foil_files=foil_files)
         (work / "job.json").write_text(json.dumps(job), encoding="utf-8")
-        command = [*vsp_python, str(ROOT / "vsp_worker.py"), str(root)]
+        command = [*vsp_python, str(SOURCE / "vsp_worker.py"), str(root)]
         with (out / "solver.log").open("w", encoding="utf-8") as log:
             try:
                 process = subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT,
@@ -188,59 +186,37 @@ def make_report(out, config, geometry, level, checks):
                   "Silhouette is geometric area. These estimates have no separation or whole-airframe drag validation.",
                   "", "## Tool checks", ""])
     lines.extend(f"- {line}" for line in checks)
-    lines.extend(["", "## Outputs", "",
-                  "- [CAD summary](geometry.csv) and [frontal-area sweep](projections.csv)",
-                  "- [CAD views](cad_comparison.png)",
-                  "- Wing geometry, tool polars and design sweeps are retained as CSV and solver files in this run folder."])
+    lines.extend(["", "## Outputs", ""])
+    for label, artifact in (
+        ("CAD summary", "geometry.csv"), ("Frontal-area sweep", "projections.csv"),
+        ("CAD views", "cad_comparison.png"), ("Wing stations", "wing_stations.csv"),
+        ("Wing polars", "wing_polars.csv"), ("Wing plots", "wing_predictions.png"),
+        ("Section polars", "airfoil_polars.csv"), ("Section plots", "section_polars.png"),
+        ("Equal-lift and tip-twist cases", "lift_targets.csv"),
+        ("XFOIL output", "xfoil/"), ("OpenVSP/VSPAERO files and logs", "openvsp/"),
+        ("Native OpenVSP project results", "native_vspaero.csv"),
+    ):
+        if (out / artifact).exists():
+            lines.append(f"- [{label}]({artifact})")
     (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("models", nargs="*", type=Path)
-    parser.add_argument("--config", type=Path, default=ROOT / "settings.json")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--tip-twist-delta", type=float, action="append", default=[])
-    parser.add_argument("--geometry-only", action="store_true")
-    parser.add_argument("--skip-xfoil", action="store_true")
-    parser.add_argument("--skip-vsp", action="store_true")
-    parser.add_argument("--no-library", action="store_true")
-    parser.add_argument("--vsp-project", type=Path, help="optional native .vsp3 for a thick or hybrid check")
-    parser.add_argument("--vsp-thick-set", type=int, default=0)
-    parser.add_argument("--vsp-thin-set", type=int, default=-1)
-    args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8-sig"))
-    angles = np.array(config["alpha_deg"], dtype=float)
-    if len(angles) < 3 or not np.all(np.isfinite(angles)) or not np.all(np.diff(angles) > 0):
-        parser.error("alpha_deg needs at least three finite, increasing entries")
-    if not args.skip_vsp and not args.geometry_only and not np.allclose(np.diff(angles), angles[1] - angles[0]):
-        parser.error("VSPAERO requires a uniformly spaced alpha_deg sweep")
-    if any(not np.isfinite(config[k]) or config[k] <= 0 for k in ("speed_m_s", "mass_kg", "step_deflection_mm", "step_angular_deflection_rad")):
-        parser.error("speed, mass and STEP mesh size must be finite and positive")
-    if args.vsp_project and (args.skip_vsp or args.geometry_only or not args.vsp_project.is_file()
-                             or args.vsp_project.suffix.lower() != ".vsp3"):
-        parser.error("--vsp-project requires an existing .vsp3 with VSPAERO enabled")
-    if not all(np.isfinite(args.tip_twist_delta)):
-        parser.error("tip twist changes must be finite")
-    try:
-        models = choose_models(args.models, config)
-    except ValueError as error:
-        parser.error(str(error))
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-    out = (args.out or ROOT / "results" / stamp).resolve()
+def run_screening(models, config, out, *, geometry_only=False, tip_twist_delta=(),
+                  skip_xfoil=False, skip_vsp=False, no_library=False,
+                  vsp_project=None, vsp_sets=(0, -1)):
+    """Write screening outputs and return the data needed by the combined report."""
     out.mkdir(parents=True, exist_ok=False)
     (out / "settings_used.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     xfoil_path = (ROOT / config["xfoil"]).resolve()
-    xfoil = xfoil_path if not args.skip_xfoil and xfoil_path.is_file() else None
-    probes = list(dict.fromkeys([0.0, *angles]))
+    xfoil = xfoil_path if not skip_xfoil and xfoil_path.is_file() else None
+    probes = list(dict.fromkeys([0.0, *config["alpha_deg"]]))
     checks, metrics, projections, aero, polars, level, stations_table = [], [], [], [], [], [], []
     shapes = {}
     failures = 0
     first_reference = None
-    for index, model in enumerate(models, 1):
-        name = model.name if sum(p.name == model.name for p in models) == 1 else f"{index}: {model.name}"
+    for index, (model, name) in enumerate(models.items(), 1):
         tag = f"{index:02d}-{model.stem}-{model.suffix[1:].lower()}"
-        print(f"Analyzing {model.name}", flush=True)
+        print(f"Screening {name}", flush=True)
         try:
             mesh = load_mesh(model, config)
             data, top, side, frontal = geometry_metrics(mesh, probes)
@@ -250,7 +226,7 @@ def main():
             metrics.append(dict(model=name, source=str(model), frontal_zero_m2=frontal[0], **data))
             projections.extend(dict(model=name, alpha_deg=alpha, frontal_m2=value)
                                for alpha, value in sorted(zip(probes, frontal)))
-            if args.geometry_only:
+            if geometry_only:
                 continue
             stations, sections, mismatch = fit_main_wing(mesh, config["wing_fit"])
             checks.append(f"{name}: maximum left/right section chord difference {mismatch * 1000:.2f} mm.")
@@ -259,7 +235,7 @@ def main():
                                            z_le_m=row[2], chord_m=row[3], twist_deg=row[4],
                                            extrapolated=number in (0, len(stations) - 1)))
             foils = [normalized_foil(f"CAD section {number}", section.foil) for number, section in enumerate(sections)]
-            for tip_delta in dict.fromkeys([0.0, *args.tip_twist_delta]):
+            for tip_delta in dict.fromkeys([0.0, *tip_twist_delta]):
                 wing = make_wing(stations, foils, tip_delta)
                 refs = reference(wing)
                 scenario = dict(model=name, tip_twist_delta_deg=tip_delta, wing_area_m2=refs["area_m2"],
@@ -275,10 +251,12 @@ def main():
                     foil_rows, status = airfoil_sweep(foils[representative], sections[representative].chord,
                                                       config, xfoil, out / "xfoil" / tag)
                     polars.extend(dict(foil=name, **r) for r in foil_rows)
-                    checks.append(f"{name}: {'XFOIL skipped' if args.skip_xfoil else status}.")
-                    if not args.skip_xfoil and not any(r["solver"] == "XFOIL" for r in foil_rows):
+                    checks.append(f"{name}: {'XFOIL skipped' if skip_xfoil else status}.")
+                    if not skip_xfoil and not any(r["solver"] == "XFOIL" for r in foil_rows):
                         failures += 1
-                    if not args.skip_vsp:
+                    if skip_vsp:
+                        checks.append(f"{name}: VSPAERO skipped.")
+                    else:
                         vsp_rows, status = vspaero_sweep(out / "openvsp" / tag, stations, foils, refs, config)
                         prediction.extend(vsp_rows)
                         checks.append(f"{name}: {status}.")
@@ -289,20 +267,27 @@ def main():
             failures += 1
             checks.append(f"{name}: {type(error).__name__}: {error}")
             print(f"  {type(error).__name__}: {error}", flush=True)
-    if first_reference and not args.no_library:
+    if first_reference and not no_library:
         folder = ROOT / config["airfoil_folder"]
-        for foil_path in sorted(folder.glob("*.dat")):
-            foil = asb.Airfoil(name=foil_path.stem, coordinates=str(foil_path)).normalize().repanel(81)
-            foil_rows, status = airfoil_sweep(foil, first_reference["mac_m"], config, xfoil,
-                                              out / "xfoil" / f"library-{foil_path.stem}")
-            polars.extend(dict(foil=foil_path.stem, **r) for r in foil_rows)
-            checks.append(f"{foil_path.stem} library comparison: {status}.")
-            if not args.skip_xfoil and not any(r["solver"] == "XFOIL" for r in foil_rows):
+        library = sorted(folder.glob("*.dat"))
+        if not library:
+            checks.append(f"No optional airfoil library files found in `{folder.resolve()}`.")
+        for foil_path in library:
+            try:
+                foil = asb.Airfoil(name=foil_path.stem, coordinates=str(foil_path)).normalize().repanel(81)
+                foil_rows, status = airfoil_sweep(foil, first_reference["mac_m"], config, xfoil,
+                                                  out / "xfoil" / f"library-{foil_path.stem}")
+                polars.extend(dict(foil=foil_path.stem, **r) for r in foil_rows)
+                checks.append(f"{foil_path.stem} library comparison: {status}.")
+                if not skip_xfoil and not any(r["solver"] == "XFOIL" for r in foil_rows):
+                    failures += 1
+            except (OSError, TypeError, ValueError) as error:
+                checks.append(f"{foil_path.stem} library comparison failed ({error}).")
                 failures += 1
-    if args.vsp_project and first_reference:
+    if vsp_project and first_reference:
         rows, status = vspaero_sweep(out / "openvsp" / "native-project", None, None, first_reference,
-                                     config, args.vsp_project.resolve(), (args.vsp_thick_set, args.vsp_thin_set))
-        checks.append(f"{args.vsp_project.name}: {status}. Native model uses the first fitted wing's references.")
+                                     config, vsp_project.resolve(), vsp_sets)
+        checks.append(f"{vsp_project.name}: {status}. Native model uses the first fitted wing's references.")
         write_csv(out / "native_vspaero.csv", rows)
         if not rows:
             failures += 1
@@ -313,9 +298,5 @@ def main():
     if shapes:
         plot_results(out, shapes, projections, aero, polars)
     make_report(out, config, metrics, level, checks)
-    print(out, flush=True)
-    return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return dict(geometry=metrics, projections=projections, level=level, stations=stations_table,
+                checks=checks, failures=failures)

@@ -1,9 +1,11 @@
 {
-  "model_folders": [
-    "Model",
-    "Models"
-  ],
   "airfoil_folder": "../../Assets/Airfoils",
+  "forward_axis": "z",
+  "up_axis": "y",
+  "stl_units": "mm",
+  "tail_mode": "auto",
+  "span_elements": null,
+  "tip_twist_delta_deg": [-2, 2],
   "wing_fit": {
     "stations_fraction": [
       0.2,

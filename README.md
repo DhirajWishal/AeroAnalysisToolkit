@@ -1,28 +1,34 @@
 # TALON preliminary aerodynamic analysis
 
-This folder runs CAD measurements, two-dimensional section polars and low-order three-dimensional predictions for screening changes before opening an OpenFOAM case. The runner uses native model dimensions and discovers STEP and STL files in either Model/ or Models/. Specify an individual export or directory on the command line to narrow a run.
+This Python project generates one report from STEP or STL exports. The report combines CAD measurements, two-dimensional section polars, main-wing predictions, and spanwise loads for the wing and exposed V-tail. The entry point is `analysis.py`. The implementation and solver workers live in `Source/`.
 
 ## Run on Windows
 
-Open PowerShell in this directory and run one of the following commands.
+Run this command from PowerShell with the Python environment activated.
 
 ~~~powershell
-.\.venv\Scripts\python.exe analyze.py
-.\.venv\Scripts\python.exe analyze.py 'Model\Skeleton-Max-Drag.STEP' --tip-twist-delta -2 --tip-twist-delta 2
-.\.venv\Scripts\python.exe analyze.py --geometry-only
+python analysis.py --model="Model/Skeleton-Max-Drag.STEP" --speed=16 --output="results/talon-run"
 ~~~
 
-Each run writes a new folder under results/. An explicit --out path must be new. Each report records the settings used and identifies failed or missing solver runs. --no-library skips the additional project airfoil library comparisons. --skip-xfoil and --skip-vsp enable a faster Python-only iteration.
+Only `--model`, `--speed`, and `--output` are required. Repeat `--model` or point it at a directory to process a batch. Output can be an empty or new directory for `REPORT.md`, or a new `.md` file with supporting files written alongside it in a `<name>-files/` directory.
 
-## Spanwise loads
+| Option | Default or behavior |
+|---|---|
+| `--forward` / `--up` | CAD +Z toward the nose and +Y up for the supplied TALON exports. For another orientation, set both axes and use the equals form for negative axes, such as `--forward=-x --up=z`. If a different forward axis is supplied on its own, up defaults to +Z for X or Y forward. |
+| `--altitude` / `--mass` | Sea level (0 m) and a 3 kg reference mass. |
+| `--stl-units` | Millimetres. FreeCAD reads STEP units from the export. |
+| `--alpha` | −6° to +10° in 2° increments. VSPAERO requires a uniform sweep. |
+| `--tip-twist-delta` | The AeroBuildup sweep includes −2°, 0°, and +2° cases. Repeat the option to set other cases, or use `--tip-twist-delta=0` for the baseline. |
+| `--tail` | `auto` tries the exposed TALON V-tail fit. Use `talon` to require that fit or `none` for main-wing-only spanwise loads. |
+| `--wing-aft-limit` / `--minimum-chord` | 0.59 m aft of the nose and 0.10 m minimum chord. Adjust these or the section stations in `settings.json` for a different wing. |
+| `--span-elements` | Three elements per fitted CAD interval by default. This gives 126 elements for the supplied wing and V-tail, or 84 for the main wing alone. Supply a positive even total across both sides to override it. |
+| `--jobs` | Defaults to the available logical CPU count for the spanwise stage. Set a positive value to override it. Workers are limited by the number of models and the Windows process-pool limit. |
 
-~~~powershell
-.\.venv\Scripts\python.exe span_analysis.py --jobs 3
-~~~
+Use `--geometry-only` for CAD checks alone, or `--skip-xfoil --skip-vsp` for an aerodynamic run that uses only the Python solvers. `--skip-refinement` omits the finer STEP mesh pass. Use `python analysis.py --help` for all options.
 
-`span_analysis.py` uses the same flight settings and accepts the same CAD inputs. It couples the main wing and exposed V-tail in a nonlinear lifting-line calculation with NeuralFoil section polars. A vortex-lattice run on the same surfaces provides an independent load distribution. The report includes strip loads in N and N/m, surface totals, the untrimmed angle where wing-plus-tail lift equals weight, and a finer-mesh check.
+The full report embeds the screening tables, spanwise lift and mesh checks, and STEP tessellation comparison. The supporting folders contain CSV tables, plots, and solver logs. The section-based fit assumes symmetric lifting surfaces. Its main-wing extraction and optional V-tail fit use the supplied TALON geometry as their starting point.
 
-Edit settings.json to change airspeed, mass, atmospheric altitude, alpha sweep, STEP deflection and wing extraction stations. The initial screening point uses 16 m/s and a 3 kg reference mass from the nearby OpenFOAM case. It uses sea-level standard atmosphere and the model's native span. The ordinary default sweep covers −6° to 10° in 2° increments. Use a uniformly spaced angle sweep when VSPAERO is enabled.
+For example, add `--span-elements=100` to use 100 total elements for both lifting line and spanwise VLM. The minimum is one element per fitted CAD interval on each side, which is 42 for the supplied wing and V-tail or 28 for the main wing alone. The report lists the actual wing and tail counts. The mesh check adds one element per fitted interval and keeps the spanwise VLM chordwise resolution at eight panels per element. The wing-only screening VLM and VSPAERO keep their own mesh settings.
 
 ## What each model produces
 
@@ -35,6 +41,9 @@ Edit settings.json to change airspeed, mass, atmospheric altitude, alpha sweep, 
 | wing_polars.csv and wing_predictions.png | Compare AeroBuildup, AeroSandbox VLM and VSPAERO. AeroBuildup uses NeuralFoil for the wing section profile drag. The VLM and VSPAERO curves show induced drag. The VSPAERO solver also produces its own profile-drag estimate in the raw file. Use their lift agreement as a cross-check and avoid mixing the two drag definitions. |
 | lift_targets.csv | Compare candidates at the same required lift. SciPy interpolates the first rising lift crossing within the sweep and reports the untrimmed moment and predicted wing drag there. Tip-twist deltas distribute linearly from zero at the root to the requested tip value. |
 | openvsp/ | Review the reconstructed .vsp3 models, raw VSPAERO polar and solver log. An existing native .vsp3 can be evaluated with --vsp-project and the configured thick/thin set indices. |
+| spanwise/spanwise_loads.csv and spanwise/span_loading.png | Compare nonlinear lifting-line and VLM loads by strip in N and N/m. The coupled model includes the exposed V-tail when the fit succeeds. The spanwise results use baseline CAD twist. |
+| spanwise/level_lift.csv and spanwise/mesh_check.csv | Inspect untrimmed lift matching and the change in load with finer solver discretization. |
+| tessellation_check.csv | Compare the two STEP tessellations. The finer pass uses half the baseline linear deflection and two-thirds of the baseline angular deflection. |
 
 In the supplied CAD exports, +Z points toward the nose, +Y points up, and X is the span axis. The analysis maps these to x aft, y span and z up. The wing model is a symmetric fit through closed outboard slices with a root-quarter-chord moment reference. The automatically fitted wing omits the body, tail, controls and propulsion. Use the VSPAERO native-project option for a manually defined lifting body or hybrid model with explicit geometry sets. The default set options use the entire native project as thick geometry. Native project coefficients use the first selected CAD wing's reference dimensions and reference point, so align the native project to those coordinates before comparing moments.
 
@@ -46,10 +55,11 @@ The workspace uses Python 3.12 for the analysis and Python 3.11 for the installe
 
 ~~~powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ~~~
 
-The FreeCAD bundled Python path in settings.json is used for headless STEP reading. The portable XFOIL and OpenVSP binaries live in .tools/. The current settings point directly to the installed Python 3.11 interpreter because the `py` launcher does not list it on this machine. Update `openvsp_python` if that installation moves. Use `--no-library` when running this copy without the optional CAD airfoil library.
+The FreeCAD bundled Python path in `settings.json` is used for STEP reading. The portable XFOIL and OpenVSP binaries live in `.tools/`. The current settings point directly to the installed Python 3.11 interpreter. Update `freecad_python`, `openvsp_python`, or the tool paths if those installations move. A different settings file can be selected with `--config`. The report records solver failures and keeps the available results. A failed solver stage returns a nonzero exit status.
 
 - [AeroSandbox API](https://aerosandbox.readthedocs.io/en/develop/autoapi/aerosandbox/)
 - [MIT XFOIL downloads and guide](https://web.mit.edu/drela/Public/web/xfoil/)

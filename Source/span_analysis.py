@@ -1,24 +1,20 @@
 """Run TALON span-load analysis using CAD sections, lifting line and VLM."""
 
-import argparse
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime, timezone
 import json
-import os
-from pathlib import Path
-
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
+import sys
 
 import numpy as np
 from scipy.optimize import brentq
 
-from analyze import ROOT, choose_models, plt, write_csv
-from geometry import load_mesh
-from span_aerodynamics import SpanSolvers, fit_airplane
+from .screening import plt, write_csv
+from .geometry import load_mesh
+from .span_aerodynamics import SpanSolvers, discretize_span, fit_airplane
 
 SOLVERS = {"Lifting line": "lifting_line", "VLM": "vlm"}
 SURFACES = ("Main wing", "V-tail")
+DEFAULT_SUBDIVISIONS = 3
+VLM_CHORDWISE_PANELS = 8
 
 
 def total_loads(solver, span, case):
@@ -57,7 +53,7 @@ def strip_loads(span, case):
 
 
 def matched_alpha(angles, cases, solver, target):
-    residual = np.array([cases[a].lift.sum() - target for a in angles])
+    residual = np.array([cases[a].lift.sum() - target if a in cases else np.nan for a in angles])
     brackets = np.flatnonzero((residual[:-1] <= 0) & (residual[1:] >= 0) & (np.diff(residual) > 0))
     if not len(brackets):
         return None, None
@@ -72,43 +68,63 @@ def matched_alpha(angles, cases, solver, target):
     return alpha, cases[alpha]
 
 
-def analyze_model(model, config):
+def analyze_model(model, name, config):
     airplane, details = fit_airplane(load_mesh(model, config), config)
-    span = SpanSolvers(airplane, config, span_subdivisions=2, chordwise_resolution=6)
-    finer = SpanSolvers(airplane, config, span_subdivisions=3, chordwise_resolution=8)
+    minimum_elements = 2 * sum(len(wing.xsecs) - 1 for wing in airplane.wings)
+    elements = config.get("span_elements")
+    if elements is None:
+        elements = DEFAULT_SUBDIVISIONS * minimum_elements
+    check_elements = elements + minimum_elements
+    span = SpanSolvers(discretize_span(airplane, elements), config,
+                       span_subdivisions=1, chordwise_resolution=VLM_CHORDWISE_PANELS)
+    finer = SpanSolvers(discretize_span(airplane, check_elements), config,
+                        span_subdivisions=1, chordwise_resolution=VLM_CHORDWISE_PANELS)
     angles = sorted(map(float, config["alpha_deg"]))
     target = config["mass_kg"] * 9.80665
-    totals, strips, level, refinement, geometry, profiles = [], [], [], [], [], []
+    totals, strips, level, refinement, geometry, profiles, errors = [], [], [], [], [], [], []
 
     for wing in airplane.wings:
         for i, section in enumerate(wing.xsecs):
             geometry.append(dict(
-                model=model.name, surface=wing.name, station=i,
+                model=name, surface=wing.name, station=i,
                 x_le_m=section.xyz_le[0], y_m=section.xyz_le[1], z_le_m=section.xyz_le[2],
                 chord_m=section.chord, twist_deg=section.twist,
                 extrapolated=wing.name == "Main wing" and i in (0, len(wing.xsecs) - 1),
             ))
-            profiles.extend(dict(model=model.name, surface=wing.name, station=i, x_c=x, z_c=z)
+            profiles.extend(dict(model=name, surface=wing.name, station=i, x_c=x, z_c=z)
                             for x, z in section.airfoil.coordinates)
 
     for label, method in SOLVERS.items():
         solver = getattr(span, method)
-        cases = {a: solver(a) for a in sorted(angles, key=abs)}
-        for alpha in angles:
-            prefix = dict(model=model.name, solver=label, case="sweep", alpha_deg=alpha)
-            totals.append(dict(**prefix, **total_loads(label, span, cases[alpha])))
+        cases = {}
+        for alpha in sorted(angles, key=abs):
+            try:
+                cases[alpha] = solver(alpha)
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
+                errors.append(f"{name} / {label} / {alpha:g}° did not solve ({error}).")
+        for alpha in sorted(cases):
+            prefix = dict(model=name, solver=label, case="sweep", alpha_deg=alpha)
+            totals.append(dict(**prefix, span_elements=elements, **total_loads(label, span, cases[alpha])))
             strips.extend(dict(**prefix, **row) for row in strip_loads(span, cases[alpha]))
-        alpha, case = matched_alpha(angles, cases, solver, target)
+        try:
+            alpha, case = matched_alpha(angles, cases, solver, target)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
+            errors.append(f"{name} / {label} lift matching failed ({error}).")
+            alpha = None
         if alpha is None:
-            level.append(dict(model=model.name, solver=label, target_N=target, status="outside sweep"))
+            level.append(dict(model=name, solver=label, target_N=target, status="no resolved crossing"))
             continue
-        prefix = dict(model=model.name, solver=label, case="required lift", alpha_deg=alpha)
+        prefix = dict(model=name, solver=label, case="required lift", alpha_deg=alpha)
         values = total_loads(label, span, case)
-        level.append(dict(**prefix, **values, target_N=target, status="solved"))
+        level.append(dict(**prefix, span_elements=elements, **values, target_N=target, status="solved"))
         strips.extend(dict(**prefix, **row) for row in strip_loads(span, case))
-        refined = total_loads(label, finer, getattr(finer, method)(alpha))
+        try:
+            refined = total_loads(label, finer, getattr(finer, method)(alpha))
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
+            errors.append(f"{name} / {label} mesh refinement failed ({error}).")
+            continue
         refinement.append(dict(
-            model=model.name, solver=label, alpha_deg=alpha,
+            model=name, solver=label, alpha_deg=alpha,
             strips=len(span.area), refined_strips=len(finer.area),
             lift_N=values["lift_N"], refined_lift_N=refined["lift_N"],
             lift_change_pct=100 * (refined["lift_N"] / values["lift_N"] - 1),
@@ -117,10 +133,13 @@ def analyze_model(model, config):
         ))
 
     return dict(
-        name=model.name, details=dict(**details, main_area_m2=airplane.s_ref, main_span_m=airplane.b_ref,
-                                      tail_root_y_m=airplane.wings[1].xsecs[0].xyz_le[1],
-                                      tail_tip_y_m=airplane.wings[1].xsecs[-1].xyz_le[1]),
-        totals=totals, strips=strips, level=level, refinement=refinement, geometry=geometry, profiles=profiles,
+        name=name, details=dict(
+            **details, main_area_m2=airplane.s_ref, main_span_m=airplane.b_ref,
+            span_elements=elements, check_elements=check_elements,
+            wing_elements=int(np.count_nonzero(span.surfaces == "Main wing")),
+        ),
+        totals=totals, strips=strips, level=level, refinement=refinement, geometry=geometry,
+        profiles=profiles, errors=errors,
     )
 
 
@@ -128,6 +147,9 @@ def plot_loads(results, out):
     figure, axes = plt.subplots(len(results), 2, figsize=(11, 3.1 * len(results)), squeeze=False, layout="constrained")
     for row_axes, result in zip(axes, results):
         for ax, surface in zip(row_axes, SURFACES):
+            if not any(row["surface"] == surface for row in result["geometry"]):
+                ax.set_axis_off()
+                continue
             for solver in SOLVERS:
                 data = sorted(
                     (row for row in result["strips"] if row["case"] == "required lift" and
@@ -162,6 +184,9 @@ def plot_loads(results, out):
     for row_axes, result in zip(axes, results):
         for ax, surface in zip(row_axes, SURFACES):
             measured = [row for row in result["geometry"] if row["surface"] == surface and not row["extrapolated"]]
+            if not measured:
+                ax.set_axis_off()
+                continue
             for i in (0, len(measured) // 2, len(measured) - 1):
                 station = measured[i]
                 points = [p for p in result["profiles"] if p["surface"] == surface and p["station"] == station["station"]]
@@ -173,7 +198,7 @@ def plot_loads(results, out):
     plt.close(figure)
 
 
-def report(results, out, config):
+def report(results, errors, out, config):
     lines = [
         "# TALON spanwise aerodynamic loads", "",
         f"Freestream {config['speed_m_s']:g} m/s at {config['altitude_m']:g} m altitude. "
@@ -186,7 +211,7 @@ def report(results, out, config):
         for row in result["level"]:
             label = f"| {result['name']} | {row['solver']} |"
             if row["status"] != "solved":
-                lines.append(f"{label} Outside sweep | — | — | — | — | — |")
+                lines.append(f"{label} No resolved crossing | — | — | — | — | — |")
                 continue
             lines.append(f"{label} {row['alpha_deg']:.2f} | {row['main_wing_lift_N']:.2f} | {row['v_tail_lift_N']:.2f} | "
                          f"{row['drag_N']:.3f} | {row['Cm']:.3f} | {row['right_main_lift_moment_Nm']:.2f} |")
@@ -217,70 +242,73 @@ def report(results, out, config):
     lines.extend([
         "",
         "## Section geometry and refinement", "",
-        "| CAD export | V-tail cant (°) | Tail cut range from center (m) | Lifting-line lift change | VLM lift change |",
-        "|---|---:|---:|---:|---:|",
+        "| CAD export | Main-wing elements | V-tail elements | Total → mesh check | V-tail cant (°) | Tail cut range (m) | Lifting-line lift change | VLM lift change |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for result in results:
         detail = result["details"]
         checks = {row["solver"]: f"{row['lift_change_pct']:+.2f}%" for row in result["refinement"]}
-        lines.append(f"| {result['name']} | {detail['tail_cant_deg']:.1f} | "
-                     f"{detail['tail_root_y_m']:.3f}–{detail['tail_tip_y_m']:.3f} | "
+        cant = f"{detail['tail_cant_deg']:.1f}" if "tail_cant_deg" in detail else "—"
+        cuts = (f"{detail['tail_root_y_m']:.3f}–{detail['tail_tip_y_m']:.3f}"
+                if "tail_root_y_m" in detail else "—")
+        total = detail["span_elements"]
+        wing = detail["wing_elements"]
+        lines.append(f"| {result['name']} | {wing} | {total - wing} | {total} → {detail['check_elements']} | {cant} | {cuts} | "
                      f"{checks.get('Lifting line', '—')} | {checks.get('VLM', '—')} |")
+    lines.extend(["", *[f"- {result['name']} — {result['details']['tail_status']}." for result in results]])
     lines.extend([
-        "", "The model mirrors 13 measured right main-wing side cuts and eight right V-tail cuts normal to the canted span. "
+        "", "The model mirrors measured right main-wing side cuts and, when fitted, eight right V-tail cuts normal to the canted span. "
         "The main-wing root and tip are extrapolated. The buried V-tail root, rounded tail cap, wingtip hardware, "
         "fuselage and propulsion are outside the lifting-surface model. The exposed tail and main wing interact "
         "through the coupled vortex system.", "",
         "The analysis evaluates NeuralFoil polars at each strip’s effective incidence and Reynolds number and "
         "solves for the circulation that gives the same sectional lift. VLM uses the same fitted surfaces and "
-        "sums six chordwise panel loads per span strip. The baseline discretization uses 84 strips and 504 VLM panels per export. "
-        "Refinement changes from two to three subdivisions per "
-        "fitted interval and from six to eight VLM chord panels, at each method’s original equal-lift incidence. "
-        "The strip coefficients include the section-model confidence so low-confidence conditions can be identified.", "",
-        "## Outputs", "",
-        "- [Spanwise lift plots](span_loading.png), [lift sweeps](lift_sweep.png), and [CAD section overlays](cad_sections.png)",
-        "- [Local strip loads and coefficients](spanwise_loads.csv), [integrated sweep](totals.csv), and [equal-lift loads](level_lift.csv)",
-        "- [CAD stations](section_geometry.csv), [normalized coordinates](airfoil_coordinates.csv), and [mesh refinement](mesh_check.csv)",
-        "- [AeroSandbox nonlinear lifting-line method](https://aerosandbox.readthedocs.io/en/master/autoapi/aerosandbox/aerodynamics/aero_3D/nonlinear_lifting_line/index.html)",
+        f"sums {VLM_CHORDWISE_PANELS} chordwise panel loads per spanwise element. "
+        "Counts include both sides of the aircraft. The mesh check adds one element per fitted CAD interval "
+        "at each method’s equal-lift incidence and keeps the chordwise VLM resolution fixed. "
+        "The strip coefficients include the section-model confidence so low-confidence conditions can be identified.",
     ])
+    if errors:
+        lines.extend(["", "## Solver failures", "", *[f"- {error}" for error in errors]])
+    lines.extend(["", "## Outputs", ""])
+    for label, artifact in (
+        ("Spanwise lift plots", "span_loading.png"), ("Lift sweeps", "lift_sweep.png"),
+        ("CAD section overlays", "cad_sections.png"), ("Local strip loads and coefficients", "spanwise_loads.csv"),
+        ("Integrated sweep", "totals.csv"), ("Equal-lift loads", "level_lift.csv"),
+        ("CAD stations", "section_geometry.csv"), ("Normalized coordinates", "airfoil_coordinates.csv"),
+        ("Mesh refinement", "mesh_check.csv"),
+    ):
+        if (out / artifact).is_file():
+            lines.append(f"- [{label}]({artifact})")
+    lines.append("- [AeroSandbox nonlinear lifting-line method](https://aerosandbox.readthedocs.io/en/master/autoapi/aerosandbox/aerodynamics/aero_3D/nonlinear_lifting_line/index.html)")
     (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("models", nargs="*", type=Path)
-    parser.add_argument("--config", type=Path, default=ROOT / "settings.json")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--jobs", type=int, default=1)
-    args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8-sig"))
-    models = choose_models(args.models, config)
-    if args.jobs < 1:
-        parser.error("--jobs must be positive")
-    angles = np.asarray(config["alpha_deg"], dtype=float)
-    if len(angles) < 2 or not np.isfinite(angles).all() or len(np.unique(angles)) != len(angles):
-        parser.error("alpha_deg must have at least two distinct, finite entries")
-    if any(not np.isfinite(config[key]) or config[key] <= 0 for key in ("speed_m_s", "mass_kg")):
-        parser.error("speed and mass must be finite and positive")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = (args.out or ROOT / "results" / f"spanwise-{stamp}").resolve()
+def run_spanwise(models, config, out, jobs=1):
     out.mkdir(parents=True, exist_ok=False)
     (out / "settings_used.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    with ProcessPoolExecutor(max_workers=min(args.jobs, len(models))) as pool:
-        pending = [(model, pool.submit(analyze_model, model, config)) for model in models]
-        results = []
-        for model, job in pending:
-            results.append(job.result())
-            print(f"Completed {model.name}", flush=True)
+    results, errors = [], []
+    workers = min(jobs, len(models))
+    if sys.platform == "win32":
+        # ProcessPoolExecutor on Windows limits a single pool to 61 workers.
+        workers = min(workers, 61)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        pending = [(name, pool.submit(analyze_model, model, name, config)) for model, name in models.items()]
+        for name, job in pending:
+            try:
+                result = job.result()
+            except (OSError, RuntimeError, ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
+                errors.append(f"{name} spanwise analysis failed ({error}).")
+            else:
+                results.append(result)
+                errors.extend(result["errors"])
+                print(f"Completed spanwise loads for {name}", flush=True)
     for name, key in (
         ("totals.csv", "totals"), ("spanwise_loads.csv", "strips"), ("level_lift.csv", "level"),
         ("mesh_check.csv", "refinement"), ("section_geometry.csv", "geometry"), ("airfoil_coordinates.csv", "profiles"),
     ):
         write_csv(out / name, [row for result in results for row in result[key]])
-    plot_loads(results, out)
-    report(results, out, config)
-    print(out, flush=True)
-
-
-if __name__ == "__main__":
-    main()
+    if results:
+        plot_loads(results, out)
+    report(results, errors, out, config)
+    return results, errors

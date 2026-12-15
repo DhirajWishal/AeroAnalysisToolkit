@@ -10,8 +10,8 @@ import neuralfoil as nf
 import numpy as np
 from scipy.optimize import root
 
-from aerodynamics import conditions, make_wing, normalized_foil, reference
-from geometry import fit_main_wing, section_from_loop, section_loops
+from .aerodynamics import conditions, make_wing, normalized_foil, reference
+from .geometry import fit_main_wing, section_from_loop, section_loops
 
 MAIN_CUTS = (0.16, 0.20, 0.27, 0.35, 0.45, 0.55, 0.65, 0.75, 0.84, 0.90, 0.93, 0.96, 0.98)
 TAIL_CUT_COUNT = 8
@@ -66,7 +66,7 @@ def tail_wing(mesh, origin):
 
 
 def fit_airplane(mesh, config):
-    settings = dict(config["wing_fit"], stations_fraction=MAIN_CUTS)
+    settings = dict(config["wing_fit"], stations_fraction=config.get("span_stations_fraction", MAIN_CUTS))
     stations, sections, chord_mismatch = fit_main_wing(mesh, settings)
     baseline, baseline_sections, _ = fit_main_wing(mesh, config["wing_fit"])
     # Use the wider first-pass station spacing for the buried root extrapolation.
@@ -76,12 +76,62 @@ def fit_airplane(mesh, config):
         normalized_foil("CAD main wing section", section.foil) for section in sections
     ])
     origin = np.array([mesh.bounds[0, 0], mesh.bounds[:, 1].mean(), sections[0].leading[2]])
-    tail, cant = tail_wing(mesh, origin)
+    wings = [main]
+    tail_mode = config.get("tail_mode", "auto")
+    details = dict(main_chord_mismatch_mm=chord_mismatch * 1000, tail_status="Disabled by request")
+    if tail_mode != "none":
+        try:
+            tail, cant = tail_wing(mesh, origin)
+        except ValueError as error:
+            if tail_mode == "talon":
+                raise
+            details["tail_status"] = str(error)
+        else:
+            wings.append(tail)
+            details.update(tail_cant_deg=cant, tail_root_y_m=tail.xsecs[0].xyz_le[1],
+                           tail_tip_y_m=tail.xsecs[-1].xyz_le[1], tail_status="Fitted exposed TALON V-tail")
     refs = reference(main)
     return asb.Airplane(
-        wings=[main, tail], xyz_ref=refs["moment_xyz_m"],
+        wings=wings, xyz_ref=refs["moment_xyz_m"],
         s_ref=refs["area_m2"], b_ref=refs["span_m"], c_ref=refs["mac_m"],
-    ), dict(tail_cant_deg=cant, main_chord_mismatch_mm=chord_mismatch * 1000)
+    ), details
+
+
+def discretize_span(airplane, elements):
+    """Retain each CAD station and divide its neighboring intervals into strips."""
+    interval_widths = np.concatenate([
+        np.diff([section.xyz_le[1] for section in wing.xsecs]) for wing in airplane.wings
+    ])
+    intervals = len(interval_widths)
+    if elements % 2 or elements < 2 * intervals:
+        raise ValueError(
+            f"{elements} spanwise elements is incompatible with the fitted symmetric geometry. "
+            f"Use an even count of at least {2 * intervals} to retain every CAD station."
+        )
+
+    # Give each half of the aircraft identical subdivisions. For counts that
+    # aren't multiples of the fitted intervals, split the widest intervals first.
+    divisions, extra = divmod(elements // 2, intervals)
+    counts = np.full(intervals, divisions, dtype=int)
+    counts[np.argsort(-interval_widths, kind="stable")[:extra]] += 1
+    meshed = airplane.copy()
+    meshed.wings = []
+    first = 0
+    for wing in airplane.wings:
+        last = first + len(wing.xsecs) - 1
+        sections = []
+        segment = wing.copy()
+        for left, right, count in zip(wing.xsecs[:-1], wing.xsecs[1:], counts[first:last]):
+            if count == 1:
+                sections.append(left)
+            else:
+                segment.xsecs = [left, right]
+                sections.extend(segment.subdivide_sections(int(count)).xsecs[:-1])
+        meshed_wing = wing.copy()
+        meshed_wing.xsecs = [*sections, wing.xsecs[-1]]
+        meshed.wings.append(meshed_wing)
+        first = last
+    return meshed
 
 
 @dataclass
