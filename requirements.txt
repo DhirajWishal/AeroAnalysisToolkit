@@ -1,7 +1,9 @@
 aerosandbox==4.2.9
+markdown-it-py==4.0.0
 matplotlib==3.10.8
 neuralfoil==0.3.3
 numpy==2.2.6
+reportlab==4.4.7
 scipy==1.15.3
 shapely==2.1.2
 trimesh==4.11.0

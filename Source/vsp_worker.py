@@ -73,14 +73,24 @@ def run(job, root):
         vsp.ClearVSPModel()
         vsp.ReadVSPFile("wing.vsp3")
         vsp.Update()
-        angles = job["angles"]
-        refs = job["refs"]
+        if job.get("prepare_only"):
+            vsp.ExportFile("fitted-airframe.stl", vsp.SET_ALL, vsp.EXPORT_STL)
+            raise_api_errors(vsp)
+            vsp.ClearVSPModel()
+            vsp.ReadVSPFile("wing.vsp3")
+            vsp.Update()
         geometry = "VSPAEROComputeGeometry"
         vsp.SetAnalysisInputDefaults(geometry)
         vsp.SetIntAnalysisInput(geometry, "GeomSet", [thick])
         vsp.SetIntAnalysisInput(geometry, "ThinGeomSet", [thin])
         vsp.ExecAnalysis(geometry)
         raise_api_errors(vsp)
+        if job.get("prepare_only"):
+            if not Path("wing.vspgeom").is_file():
+                raise RuntimeError("VSPAERO did not export the full-airframe panel mesh")
+            return
+        angles = job["angles"]
+        refs = job["refs"]
         analysis = "VSPAEROSweep"
         vsp.SetAnalysisInputDefaults(analysis)
         for key, value in {

@@ -27,14 +27,14 @@ def available_cpu_count():
 
 def make_parser():
     parser = argparse.ArgumentParser(
-        description="Generate a full CAD, aerodynamic polar, and spanwise loads report from STEP or STL.",
+        description="Generate a full-airframe BWB potential-flow report from STEP or STL.",
         epilog="Example: python analysis.py --model Model/Skeleton-Max-Drag.STEP --speed 16 --output results/run",
     )
     parser.add_argument("--model", required=True, action="append", type=Path,
                         help="STEP/STL file or directory. Repeat for multiple inputs.")
     parser.add_argument("--config", type=Path, default=ROOT / "settings.json", help="JSON settings file")
     parser.add_argument("--output", "--out", required=True, type=Path,
-                        help="Empty or new output directory, or a new Markdown report path")
+                        help="Empty or new output directory, or a new .pdf or .md report path")
     parser.add_argument("--forward", type=str.lower, help="CAD nose axis (default +z). Use --forward=-x for a negative axis.")
     parser.add_argument("--up", type=str.lower, help="CAD up axis (default +y on TALON). Use --up=-z for a negative axis.")
     parser.add_argument("--stl-units", choices=("mm", "cm", "m", "in", "ft"), help="STL coordinate units (default mm). STEP units are read by FreeCAD.")
@@ -45,16 +45,26 @@ def make_parser():
     parser.add_argument("--tip-twist-delta", action="append", type=float, metavar="DEG",
                         help="Add a linear tip-twist case to the baseline. Repeat to set cases (default -2 and +2). Use 0 for baseline only.")
     parser.add_argument("--tail", choices=("auto", "talon", "none"),
-                        help="Try the TALON V-tail fit, require it, or model the main wing alone")
+                        help="Try the TALON V-tail fit, require it, or omit the tail")
     parser.add_argument("--wing-aft-limit", type=float, metavar="M", help="Maximum aft distance of a main-wing section from the nose")
     parser.add_argument("--minimum-chord", type=float, metavar="M", help="Minimum chord of a closed main-wing section")
     parser.add_argument("--span-elements", type=int, metavar="N",
-                        help="Even total spanwise element count across both sides and all fitted lifting surfaces "
-                             "(default: 126 for the supplied TALON wing and V-tail)")
+                        help="Even total number of spanwise load bands for the full airframe, "
+                             "or aerodynamic strips in lifting-surfaces mode (default: 126 for TALON)")
+    parser.add_argument("--lattice-span", type=int, metavar="N",
+                        help="Vortex-lattice strips per spanwise CAD interval (default: 3)")
+    parser.add_argument("--lattice-chord", type=int, metavar="N",
+                        help="Vortex-lattice panels per chord (default: 8)")
     parser.add_argument("--jobs", type=int, default=available_cpu_count(),
-                        help="Concurrent spanwise model jobs (default: available logical CPUs)")
+                        help="Concurrent model jobs or native panel cases (default: available logical CPUs)")
+    parser.add_argument("--analysis-scope", choices=("full-airframe", "lifting-surfaces"), default="full-airframe",
+                        help="Use the full BWB model or run the earlier wing-and-tail workflow")
+    parser.add_argument("--airframe-solver", choices=("vlm", "panel"),
+                        help="Fast full-airframe VLM (default) or VSPAERO with a native --vsp-project")
+    parser.add_argument("--wing-baseline", action="store_true",
+                        help="Also run the earlier lifting-surface workflow for comparison")
     parser.add_argument("--geometry-only", action="store_true", help="Run CAD and STEP tessellation checks only")
-    parser.add_argument("--skip-spanwise", action="store_true", help="Skip coupled lifting-line and spanwise VLM loads")
+    parser.add_argument("--skip-spanwise", action="store_true", help="Skip spanwise load output")
     parser.add_argument("--skip-refinement", action="store_true", help="Skip the second, finer STEP tessellation")
     parser.add_argument("--skip-xfoil", action="store_true", help="Skip XFOIL section polars")
     parser.add_argument("--skip-vsp", action="store_true", help="Skip OpenVSP/VSPAERO")
@@ -82,16 +92,27 @@ def load_config(args):
     for argument, setting in (
         ("speed", "speed_m_s"), ("altitude", "altitude_m"), ("mass", "mass_kg"),
         ("alpha", "alpha_deg"), ("stl_units", "stl_units"), ("tail", "tail_mode"),
-        ("span_elements", "span_elements"),
+        ("span_elements", "span_elements"), ("lattice_span", "lattice_span"), ("lattice_chord", "lattice_chord"),
     ):
         value = getattr(args, argument)
         if value is not None:
             config[setting] = value
     config.setdefault("stl_units", "mm")
     config.setdefault("tail_mode", "auto")
+    config["airframe_solver"] = args.airframe_solver or ("panel" if args.vsp_project else config.get("airframe_solver", "vlm"))
+    if config["airframe_solver"] not in ("vlm", "panel"):
+        raise ValueError("airframe_solver must be vlm or panel")
+    if args.analysis_scope == "full-airframe" and args.vsp_project and config["airframe_solver"] != "panel":
+        raise ValueError("A native --vsp-project requires --airframe-solver=panel")
+    if (args.analysis_scope == "full-airframe" and config["airframe_solver"] == "panel"
+            and args.vsp_project is None and not args.geometry_only):
+        raise ValueError("Native panel analysis requires a full-airframe --vsp-project.")
+    for key in ("lattice_span", "lattice_chord"):
+        if key in config and (type(config[key]) is not int or config[key] < 1):
+            raise ValueError(f"--{key.replace('_', '-')} must be a positive integer.")
     elements = config.setdefault("span_elements", None)
     if elements is not None and (type(elements) is not int or elements < 2 or elements % 2):
-        raise ValueError("--span-elements must be a positive even integer for the symmetric lifting surfaces")
+        raise ValueError("--span-elements must be a positive even integer")
     if config["stl_units"] not in STL_UNITS:
         raise ValueError("Invalid STL units in the configuration")
     if config["tail_mode"] not in ("auto", "talon", "none"):
@@ -112,11 +133,17 @@ def load_config(args):
     steps = [right - left for left, right in zip(angles, angles[1:])]
     if len(angles) < 3 or not all(map(math.isfinite, angles)) or min(steps) <= 0:
         raise ValueError("Supply at least three finite, increasing angle-of-attack values")
-    if not (args.geometry_only or args.skip_vsp) and not all(math.isclose(s, steps[0]) for s in steps):
-        raise ValueError("VSPAERO requires a uniformly spaced angle sweep. Use regular increments or --skip-vsp.")
+    lifting_surfaces = args.analysis_scope == "lifting-surfaces" or args.wing_baseline
+    if args.analysis_scope == "full-airframe" and config["airframe_solver"] == "panel" and args.skip_vsp and not args.geometry_only:
+        raise ValueError("The thick panel solve uses VSPAERO. Use --airframe-solver=vlm with --skip-vsp.")
+    if lifting_surfaces and not (args.geometry_only or args.skip_vsp) and not all(math.isclose(s, steps[0]) for s in steps):
+        raise ValueError("The lifting-surface VSPAERO sweep requires regular angle increments.")
     twists = args.tip_twist_delta if args.tip_twist_delta is not None else config.get("tip_twist_delta_deg", [-2.0, 2.0])
     if not all(map(math.isfinite, twists)):
         raise ValueError("Tip twist changes must be finite")
+    if args.tip_twist_delta is not None and not lifting_surfaces:
+        raise ValueError("Tip twist deltas apply to --wing-baseline or --analysis-scope=lifting-surfaces. "
+                         "Supply each full-airframe CAD variant as a model to compare its actual geometry.")
     config["tip_twist_delta_deg"] = twists
     if args.jobs < 1:
         raise ValueError("--jobs must be positive")
@@ -128,12 +155,18 @@ def load_config(args):
 
 def output_paths(requested):
     requested = requested.resolve()
-    report = requested if requested.suffix.lower() == ".md" else requested / "REPORT.md"
-    directory = requested.with_name(requested.stem + "-files") if report == requested else requested
-    if report.exists() or (directory.exists() and (not directory.is_dir() or any(directory.iterdir()))):
+    suffix = requested.suffix.lower()
+    if suffix in {".pdf", ".md"}:
+        directory = requested.with_name(requested.stem + "-files")
+        report = requested if suffix == ".md" else directory / "REPORT.md"
+        pdf = requested if suffix == ".pdf" else requested.with_suffix(".pdf")
+    else:
+        directory = requested
+        report, pdf = directory / "REPORT.md", directory / "REPORT.pdf"
+    if pdf.exists() or report.exists() or (directory.exists() and (not directory.is_dir() or any(directory.iterdir()))):
         raise ValueError(f"Output already contains files ({directory}). Choose an empty or new destination.")
     directory.mkdir(parents=True, exist_ok=True)
-    return directory, report
+    return directory, report, pdf
 
 
 def report_link(path, parent):
@@ -225,32 +258,46 @@ def main():
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     try:
         from .screening import choose_models, run_screening
+        from .full_airframe import run_full_airframe
+        from .pdf_report import render_pdf
         from .span_analysis import run_spanwise
     except ModuleNotFoundError as error:
         parser.error(f"{error}. Install the analysis dependencies with python -m pip install -r requirements.txt.")
     try:
         config = load_config(args)
         paths = choose_models(args.model)
+        if args.vsp_project and args.analysis_scope == "full-airframe" and len(paths) != 1:
+            raise ValueError("Use one CAD reference model per native full-airframe --vsp-project.")
         copies = Counter(path.name for path in paths)
         models = {path: path.name if copies[path.name] == 1 else f"{i}: {path.name}" for i, path in enumerate(paths, 1)}
-        out, report = output_paths(args.output)
+        out, report, pdf = output_paths(args.output)
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
 
-    resolved = dict(config, models=[str(path) for path in models],
+    full_airframe = args.analysis_scope == "full-airframe"
+    baseline = not full_airframe or args.wing_baseline
+    resolved = dict(config, models=[str(path) for path in models], analysis_scope=args.analysis_scope,
+                    wing_baseline=args.wing_baseline,
+                    vsp_project=str(args.vsp_project.resolve()) if args.vsp_project else None,
+                    vsp_thick_set=args.vsp_thick_set, vsp_thin_set=args.vsp_thin_set,
                     geometry_only=args.geometry_only, skip_xfoil=args.skip_xfoil, skip_vsp=args.skip_vsp,
                     skip_spanwise=args.skip_spanwise, skip_refinement=args.skip_refinement,
                     no_library=args.no_library, jobs=args.jobs)
     (out / "settings_used.json").write_text(json.dumps(resolved, indent=2) + "\n", encoding="utf-8")
     screening = run_screening(
-        models, config, out / "screening", geometry_only=args.geometry_only,
+        models, config, out / "screening", geometry_only=args.geometry_only or not baseline,
         tip_twist_delta=config["tip_twist_delta_deg"],
         skip_xfoil=args.skip_xfoil, skip_vsp=args.skip_vsp, no_library=args.no_library,
-        vsp_project=args.vsp_project, vsp_sets=(args.vsp_thick_set, args.vsp_thin_set),
+        vsp_project=None if full_airframe else args.vsp_project, vsp_sets=(args.vsp_thick_set, args.vsp_thin_set),
     )
     sections = [out / "screening" / "REPORT.md"]
     failures = screening["failures"]
-    if not (args.geometry_only or args.skip_spanwise):
+    if full_airframe and not args.geometry_only:
+        failures += run_full_airframe(models, config, out / "full-airframe", jobs=args.jobs,
+                                      project=args.vsp_project, sets=(args.vsp_thick_set, args.vsp_thin_set),
+                                      pressure=not args.skip_spanwise)
+        sections.insert(0, out / "full-airframe" / "REPORT.md")
+    if baseline and not (args.geometry_only or args.skip_spanwise):
         _, errors = run_spanwise(models, config, out / "spanwise", args.jobs)
         failures += len(errors)
         sections.append(out / "spanwise" / "REPORT.md")
@@ -260,12 +307,13 @@ def main():
         fine_config = dict(config, step_deflection_mm=config["step_deflection_mm"] / 2,
                            step_angular_deflection_rad=config["step_angular_deflection_rad"] * 2 / 3)
         fine = run_screening(
-            step_models, fine_config, out / "refinement", geometry_only=args.geometry_only,
+            step_models, fine_config, out / "refinement", geometry_only=args.geometry_only or not baseline,
             skip_xfoil=True, skip_vsp=True, no_library=True,
         )
         failures += fine["failures"]
         refinement = refinement_summary(screening, fine, out)
         sections.append(out / "refinement" / "REPORT.md")
     write_report(report, out, config, models, refinement, sections, failures)
-    print(report, flush=True)
+    render_pdf(report, pdf)
+    print(pdf, flush=True)
     return int(bool(failures))

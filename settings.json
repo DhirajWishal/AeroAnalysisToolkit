@@ -4,7 +4,10 @@
   "up_axis": "y",
   "stl_units": "mm",
   "tail_mode": "auto",
+  "airframe_solver": "vlm",
   "span_elements": null,
+  "lattice_span": 3,
+  "lattice_chord": 8,
   "tip_twist_delta_deg": [-2, 2],
   "wing_fit": {
     "stations_fraction": [
