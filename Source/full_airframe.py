@@ -29,6 +29,8 @@ def run_logged(command, folder, log, timeout):
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ValueError(f"{error}. See {folder / log}") from error
     if result.returncode:
+        if result.returncode & 0xffffffff == 0xc0000005:
+            raise ValueError(f"Solver crashed with a Windows access violation (0xC0000005). See {folder / log}")
         raise ValueError(f"Solver exited with code {result.returncode}. See {folder / log}")
 
 
@@ -102,7 +104,7 @@ def case_input(alpha, config, refs, pressure):
         Mach=float(speed / atmosphere.speed_of_sound()), AoA=alpha, Beta=0,
         ReCref=float(speed * refs["mac_m"] / atmosphere.kinematic_viscosity()),
         Rho=float(atmosphere.density()), Vinf=speed, StallModel=0, Symmetry=0,
-        NumWakeNodes=32, WakeIters=config.get("panel_wake_iterations", 5),
+        NumWakeNodes=config.get("panel_wake_nodes", 32), WakeIters=config.get("panel_wake_iterations", 5),
         WriteTecplotFile=int(pressure), NumberOfControlGroups=0, NumberofSurveyPoints=0,
         NumberOfQuadTrees=0, NumberOfInlets=0, NumberOfNozzles=0, VSP_StabilityType=0,
     )

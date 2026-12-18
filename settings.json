@@ -41,6 +41,28 @@
   "openvsp_python": [
     "C:\\Users\\RLG Evo\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
   ],
+  "vspaero_seed_length_mm": 16,
+  "vspaero_cad_wakes": {
+    "Skeleton-Max-Drag-1500": {
+      "main wing and centerbody": [-15, 41, 27],
+      "right V-tail": [1],
+      "left V-tail": [-8]
+    },
+    "Skeleton": {
+      "main wing and centerbody": [-31, -44, 16],
+      "left V-tail": [-1],
+      "right V-tail": [8]
+    }
+  },
+  "vspaero_cad_preparation": {
+    "Skeleton": {
+      "trim_faces": [40],
+      "seam_edges": [27, 58],
+      "surface_deflection_mm": 0.3,
+      "surface_angular_deflection_rad": 0.55,
+      "max_wake_segment_m": 0.04
+    }
+  },
   "step_deflection_mm": 0.4,
   "step_angular_deflection_rad": 0.6,
   "freecad_python": "E:\\Applications\\FreeCAD 1.1\\bin\\python.exe"

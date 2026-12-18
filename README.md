@@ -48,6 +48,16 @@ The supplied CAD exports have +Z toward the nose, +Y up, and X along the span. T
 
 The lattice models attached potential flow on mean surfaces and uses a prescribed straight wake. The exterior CAD wetted area feeds a smooth turbulent skin-friction estimate. Thickness-induced pressure effects, separation, base drag, propulsion, and full-airframe trim are outside the default model. The reported lift match is untrimmed.
 
+## Run VSPAERO directly on the STEP solid
+
+~~~powershell
+python analysis.py --vspaero --model Model/Skeleton-Max-Drag-1500.STEP --speed 16 --output results/talon-1500-vspaero
+~~~
+
+This workflow meshes the full CAD exterior in FreeCAD and writes the native VSPAERO geometry and wake files. It also exports the surface in metre-based STL and Cart3D formats. `settings.json` identifies the signed FreeCAD edge indices for the continuous main-wing and centerbody wake and the two V-tail wakes. A negative index reverses that edge in the wake path. The export divides ordinary surface edges that would otherwise join the wake paths in the solver. For another STEP model, provide its own edge lists under `vspaero_cad_wakes` and check the exported wake plot.
+
+The report compares fixed-wake results at a common incidence on three meshes and checks a relaxed wake on the sweep mesh. The angle sweep starts after a case passes the solver residual and load checks. `vspaero/sensitivity.csv` includes the numerical diagnostics, and each case retains its native history and log. `--geometry-only` exports and checks the meshes without starting the solver. `--skip-refinement` keeps one mesh and its fixed-wake check. The direct workflow uses `vspaero_executable` when configured and otherwise uses `vspaero.exe` from the configured OpenVSP directory.
+
 ## Rebuild the local setup
 
 The workspace uses Python 3.12 for the analysis and Python 3.11 for the installed OpenVSP 3.55.0 SDK. Rebuild the Python environment with:
