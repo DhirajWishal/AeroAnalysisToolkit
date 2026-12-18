@@ -26,7 +26,9 @@ def run_logged(command, folder, log, timeout):
         try:
             result = subprocess.run(command, cwd=folder, stdout=stream, stderr=subprocess.STDOUT,
                                     timeout=timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f"Process timed out after {timeout:g} seconds. See {folder / log}") from error
+        except OSError as error:
             raise ValueError(f"{error}. See {folder / log}") from error
     if result.returncode:
         if result.returncode & 0xffffffff == 0xc0000005:

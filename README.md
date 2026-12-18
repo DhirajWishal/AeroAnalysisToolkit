@@ -44,7 +44,7 @@ The parameters `--span-elements=100 --lattice-span=4` produce 100 reporting band
 | `screening/geometry.csv`, `projections.csv`, and `cad_comparison.png` | Review whole-CAD dimensions, silhouette, wetted area, surface edge counts, and frontal projections. |
 | `tessellation_check.csv` | Compare STEP tessellations. The finer pass uses half the baseline linear deflection and two-thirds of the baseline angular deflection. |
 
-The supplied CAD exports have +Z toward the nose, +Y up, and X along the span. The analysis maps these to x aft, y span, and z up. The lattice expects a symmetric BWB configuration. It uses the CAD top silhouette for reference area and the quarter overall aircraft length for the pitch reference. A native OpenVSP model should use the same axes, origin, and units as the fitted geometry. Use `--wing-baseline` or `--analysis-scope=lifting-surfaces` to access the earlier main-wing polars, optional tip-twist variants, and wing-and-tail lifting-line strip comparison.
+The Max Drag CAD exports have +Z toward the nose, +Y up, and X along the span. The analysis maps these to x aft, y span, and z up. The lattice expects a symmetric BWB configuration. It uses the CAD top silhouette for reference area and the quarter overall aircraft length for the pitch reference. A native OpenVSP model should use the same axes, origin, and units as the fitted geometry. Use `--wing-baseline` or `--analysis-scope=lifting-surfaces` to access the earlier main-wing polars, optional tip-twist variants, and wing-and-tail lifting-line strip comparison.
 
 The lattice models attached potential flow on mean surfaces and uses a prescribed straight wake. The exterior CAD wetted area feeds a smooth turbulent skin-friction estimate. Thickness-induced pressure effects, separation, base drag, propulsion, and full-airframe trim are outside the default model. The reported lift match is untrimmed.
 
@@ -53,6 +53,14 @@ The lattice models attached potential flow on mean surfaces and uses a prescribe
 ~~~powershell
 python analysis.py --vspaero --model Model/Skeleton-Max-Drag-1500.STEP --speed 16 --output results/talon-1500-vspaero
 ~~~
+
+For `Skeleton.step`, use its negative Y forward and positive Z up CAD axes.
+
+~~~powershell
+python analysis.py --vspaero --model Model/Skeleton.step --forward=-y --up z --speed 16 --output results/skeleton-cruise-vspaero
+~~~
+
+The `Skeleton` preparation preset rebuilds one V-tail face trim, stitches the two circular mesh seams, and subdivides long wake attachment edges before export.
 
 This workflow meshes the full CAD exterior in FreeCAD and writes the native VSPAERO geometry and wake files. It also exports the surface in metre-based STL and Cart3D formats. `settings.json` identifies the signed FreeCAD edge indices for the continuous main-wing and centerbody wake and the two V-tail wakes. A negative index reverses that edge in the wake path. The export divides ordinary surface edges that would otherwise join the wake paths in the solver. For another STEP model, provide its own edge lists under `vspaero_cad_wakes` and check the exported wake plot.
 

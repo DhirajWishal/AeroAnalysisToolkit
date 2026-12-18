@@ -77,16 +77,24 @@ def make_parser():
     return parser
 
 
-def load_config(args):
+def load_config(args, models=()):
     from .geometry import STL_UNITS, body_transform
 
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     previous_forward = config.get("forward_axis", "z")
+    previous_up = config.get("up_axis", "y")
+    if args.vspaero:
+        preparation = config.get("vspaero_cad_preparation", {})
+        presets = [preparation.get(path.stem, {}) for path in models]
+        axes = {(preset.get("forward_axis", previous_forward), preset.get("up_axis", previous_up))
+                for preset in presets}
+        if len(axes) == 1:
+            previous_forward, previous_up = axes.pop()
     forward = args.forward or previous_forward
     up = args.up
     if up is None:
         if forward.lstrip("+-") == previous_forward.lstrip("+-"):
-            up = config.get("up_axis", "y")
+            up = previous_up
         else:
             up = "y" if forward.lstrip("+-") == "z" else "z"
     body_transform(forward, up)
@@ -271,8 +279,8 @@ def main():
     except ModuleNotFoundError as error:
         parser.error(f"{error}. Install the analysis dependencies with python -m pip install -r requirements.txt.")
     try:
-        config = load_config(args)
         paths = choose_models(args.model)
+        config = load_config(args, paths)
         if args.vspaero:
             mapping = config.get("vspaero_cad_wakes", {})
             size = config.get("vspaero_seed_length_mm", 16)

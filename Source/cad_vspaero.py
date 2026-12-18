@@ -24,6 +24,10 @@ def prepare(model, name, folder, config, refine):
     folder.mkdir()
     groups = config["vspaero_cad_wakes"][model.stem]
     preset = config.get("vspaero_cad_preparation", {}).get(model.stem, {})
+    transform = body_transform(config["forward_axis"], config["up_axis"])
+    expected_axes = (preset.get("forward_axis", config["forward_axis"]), preset.get("up_axis", config["up_axis"]))
+    if not np.array_equal(transform, body_transform(*expected_axes)):
+        raise ValueError(f"{model.name} requires --forward={expected_axes[0]} --up={expected_axes[1]} for its stored wake paths")
     stitch = bool(preset.get("seam_edges"))
     grids = STITCHED_GRIDS if stitch else GRIDS
     if not refine:
@@ -45,7 +49,6 @@ def prepare(model, name, folder, config, refine):
                 str(preset.get("surface_angular_deflection_rad", config["step_angular_deflection_rad"])),
                 str(job_path)], folder, "mesh.log", 240)
     cad = json.loads((folder / "cad.json").read_text(encoding="utf-8"))
-    transform = body_transform(config["forward_axis"], config["up_axis"])
     stl_config = dict(config, stl_units="mm")
     if stitch:
         circles = [(np.asarray(seam["center_mm"]) @ transform.T * 0.001,

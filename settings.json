@@ -49,13 +49,15 @@
       "left V-tail": [-8]
     },
     "Skeleton": {
-      "main wing and centerbody": [-31, -44, 16],
-      "left V-tail": [-1],
-      "right V-tail": [8]
+      "main wing and centerbody": [-16, 44, 31],
+      "left V-tail": [-8],
+      "right V-tail": [1]
     }
   },
   "vspaero_cad_preparation": {
     "Skeleton": {
+      "forward_axis": "-y",
+      "up_axis": "z",
       "trim_faces": [40],
       "seam_edges": [27, 58],
       "surface_deflection_mm": 0.3,

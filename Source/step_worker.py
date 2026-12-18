@@ -34,12 +34,14 @@ if options:
     initial_area, initial_volume = shape.Area, shape.Volume
     faces = job.get("trim_faces", [])
     for index in faces:
+        if not 1 <= index <= len(shape.Faces):
+            raise ValueError(f"CAD face {index} is outside the STEP face inventory")
         original = shape.Faces[index - 1]
         fixed = Part.Face(original.Surface, original.OuterWire)
         fixed.fix(0.001, 0.00001, 0.05)
         shape = shape.replaceShape([(original, fixed)])
-    if len(shape.Solids) != 1 or not shape.isValid():
-        raise ValueError("Expected one valid STEP solid")
+    if len(shape.Solids) != 1 or not shape.isClosed() or not shape.isValid():
+        raise ValueError("Expected one valid, closed STEP solid")
     curves = {}
     for index in job["edge_ids"]:
         if not 1 <= index <= len(shape.Edges):
@@ -49,6 +51,8 @@ if options:
         curves[index] = [tuple(point) for point in edge.discretize(Number=count)]
     circles = []
     for index in job.get("seam_edges", []):
+        if not 1 <= index <= len(shape.Edges):
+            raise ValueError(f"CAD seam edge {index} is outside the STEP edge inventory")
         circle = shape.Edges[index - 1].Curve
         if not isinstance(circle, Part.Circle):
             raise ValueError(f"STEP seam edge {index} must be a circle")
