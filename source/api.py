@@ -106,10 +106,10 @@ def analyze(
     """
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
-    from Source.config import load_config
-    from Source.pdf_report import render_pdf
-    from Source.run_report import output_paths, write_report
-    from Source.screening import choose_models
+    from source.config import load_config
+    from source.pdf_report import render_pdf
+    from source.run_report import output_paths, write_report
+    from source.screening import choose_models
 
     args = options if options is not None else AnalysisOptions()
     candidates = [models] if isinstance(models, (str, os.PathLike)) else models
@@ -160,21 +160,21 @@ def validate_wake_edges(paths, config):
 
 def run_stages(models, config, out, args, project):
     if args.vspaero:
-        from Source.cad_vspaero import run_cad_vspaero
+        from source.cad_vspaero import run_cad_vspaero
 
         folder = out / "vspaero"
         failures = run_cad_vspaero(models, config, folder, args)
         return [folder / "REPORT.md"], [], {"vspaero": failures}
 
     if config["airframe_solver"] == "avl":
-        from Source.avl_airframe import run_avl_airframe
+        from source.avl_airframe import run_avl_airframe
 
         folder = out / "avl"
         failures = run_avl_airframe(models, config, folder, args)
         return [folder / "REPORT.md"], [], {"avl": failures}
 
-    from Source.run_report import refinement_summary
-    from Source.screening import run_screening
+    from source.run_report import refinement_summary
+    from source.screening import run_screening
 
     full_airframe = args.analysis_scope == "full-airframe"
     baseline = not full_airframe or args.wing_baseline
@@ -188,7 +188,7 @@ def run_stages(models, config, out, args, project):
     sections = [out / "screening" / "REPORT.md"]
     stage_failures = {"screening": screening["failures"]}
     if full_airframe and not args.geometry_only:
-        from Source.full_airframe import run_full_airframe
+        from source.full_airframe import run_full_airframe
 
         stage_failures["full-airframe"] = run_full_airframe(
             models, config, out / "full-airframe", jobs=args.jobs,
@@ -196,7 +196,7 @@ def run_stages(models, config, out, args, project):
         )
         sections.insert(0, out / "full-airframe" / "REPORT.md")
     if baseline and not (args.geometry_only or args.skip_spanwise):
-        from Source.span_analysis import run_spanwise
+        from source.span_analysis import run_spanwise
 
         _, errors = run_spanwise(models, config, out / "spanwise", args.jobs)
         stage_failures["spanwise"] = len(errors)

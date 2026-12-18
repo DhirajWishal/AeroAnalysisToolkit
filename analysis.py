@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from aero_analysis_toolkit.cli import main
+from source.cli import main
 
 
 if __name__ == "__main__":

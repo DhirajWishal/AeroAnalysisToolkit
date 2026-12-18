@@ -73,7 +73,7 @@ print(result.failure_count, result.manifest)
 
 ## Configure external tools
 
-STL screening, the built-in lattice, and the Python lifting-surface solvers use the installed Python dependencies. A JSON file supplied with `--config` or `AnalysisOptions(config=...)` overrides the [bundled defaults](Source/defaults.json). An override file can contain just the settings you need. Relative tool paths resolve from the configuration file's directory. Absolute paths and executable names on `PATH` are also supported for executable settings.
+STL screening, the built-in lattice, and the Python lifting-surface solvers use the installed Python dependencies. A JSON file supplied with `--config` or `AnalysisOptions(config=...)` overrides the [bundled defaults](source/data/defaults.json). An override file can contain just the settings you need. Relative tool paths resolve from the configuration file's directory. Absolute paths and executable names on `PATH` are also supported for executable settings.
 
 | Setting | Purpose |
 | --- | --- |
@@ -83,4 +83,4 @@ STL screening, the built-in lattice, and the Python lifting-surface solvers use 
 | `avl_executable` | MIT AVL executable for CAD-derived AVL analysis. |
 | `xfoil` and `airfoil_folder` | Optional XFOIL executable and directory of `.dat` airfoils for section-polar comparisons. |
 
-See the [TALON example](examples/README.md) for model-specific solver settings and commands. Regenerate a PDF from an existing report with `python -m Source.pdf_report results/wing/REPORT.md`.
+See the [TALON example](examples/README.md) for model-specific solver settings and commands. Regenerate a PDF from an existing report with `python -m source.pdf_report results/wing/REPORT.md`.

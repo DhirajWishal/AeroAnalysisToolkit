@@ -1,13 +1,13 @@
 # TALON example
 
-The original models are in [Model/](../Model/). The [TALON preset](talon.json) contains the blended wing-body fit thresholds, CAD wake edges, STEP preparation settings, and AVL fit for those models. Use the preset explicitly with the toolkit or invoke the original `analysis.py` wrapper, which selects it automatically.
+The original models are in [model/](../model/). The [TALON preset](talon.json) contains the blended wing-body fit thresholds, CAD wake edges, STEP preparation settings, and AVL fit for those models. Use the preset explicitly with the toolkit or invoke the original `analysis.py` wrapper, which selects it automatically.
 
 For STEP, set `AERO_FREECAD_PYTHON` to the executable from a FreeCAD installation that can import the bundled modules. For native OpenVSP Python runs, add `openvsp_python` to a local copy of the preset. The supplied executable paths refer to the repository's local `.tools/` directory. When copying the preset, keep it in this directory or update its relative paths.
 
 ```powershell
-aero-analysis --config examples/talon.json --model Model/Skeleton-Max-Drag.STEP --speed 16 --output results/talon-vlm
-aero-analysis --config examples/talon.json --model Model/Skeleton-Max-Drag-1500.STEP --vspaero --speed 16 --output results/talon-vspaero
-aero-analysis --config examples/talon.json --model Model/Skeleton.step --airframe-solver avl --speed 16 --output results/talon-avl
+aero-analysis --config examples/talon.json --model model/Skeleton-Max-Drag.STEP --speed 16 --output results/talon-vlm
+aero-analysis --config examples/talon.json --model model/Skeleton-Max-Drag-1500.STEP --vspaero --speed 16 --output results/talon-vspaero
+aero-analysis --config examples/talon.json --model model/Skeleton.step --airframe-solver avl --speed 16 --output results/talon-avl
 ```
 
 The Max Drag exports have CAD +Z toward the nose and +Y up. The direct VSPAERO and AVL presets for `Skeleton.step` use CAD −Y forward and +Z up. Run models with different source axes separately.

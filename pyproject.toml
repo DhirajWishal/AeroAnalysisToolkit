@@ -11,13 +11,13 @@ requires-python = ">=3.11"
 dynamic = ["dependencies"]
 
 [project.scripts]
-aero-analysis = "aero_analysis_toolkit.cli:main"
+aero-analysis = "source.cli:main"
 
 [tool.setuptools]
-packages = ["aero_analysis_toolkit", "Source"]
+packages = [ "source"]
 
 [tool.setuptools.package-data]
-Source = ["defaults.json"]
+source = ["data/defaults.json"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

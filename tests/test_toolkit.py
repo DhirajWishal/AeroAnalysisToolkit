@@ -6,7 +6,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from aero_analysis_toolkit import AnalysisOptions, analyze
+from source import AnalysisOptions, analyze
 from examples.make_wing import write_wing
 
 
