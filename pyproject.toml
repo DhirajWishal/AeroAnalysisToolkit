@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "AeroAnalysisToolkit"
+version = "0.1.0"
+description = "CAD geometry diagnostics and low-order aerodynamic analysis of aircraft models"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[project.scripts]
+aero-analysis = "aero_analysis_toolkit.cli:main"
+
+[tool.setuptools]
+packages = ["aero_analysis_toolkit", "Source"]
+
+[tool.setuptools.package-data]
+Source = ["defaults.json"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

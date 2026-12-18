@@ -1,0 +1,216 @@
+"""Run analyses from Python and locate the generated data."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+from typing import Iterable, Sequence
+
+
+def available_cpu_count() -> int:
+    """Prefer CPUs available to the current process."""
+    process_count = getattr(os, "process_cpu_count", None)
+    if process_count is not None and (count := process_count()):
+        return count
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+@dataclass(frozen=True)
+class AnalysisOptions:
+    """Overrides for the flight conditions, geometry fit, and solver."""
+
+    config: str | Path | None = None
+    forward: str | None = None
+    up: str | None = None
+    stl_units: str | None = None
+    speed: float | None = None
+    altitude: float | None = None
+    mass: float | None = None
+    alpha: Sequence[float] | None = None
+    tip_twist_delta: Sequence[float] | None = None
+    tail: str | None = None
+    geometry_fit: str | None = None
+    wing_aft_limit: float | None = None
+    minimum_chord: float | None = None
+    span_elements: int | None = None
+    lattice_span: int | None = None
+    lattice_chord: int | None = None
+    jobs: int = field(default_factory=available_cpu_count)
+    analysis_scope: str = "full-airframe"
+    airframe_solver: str | None = None
+    cg: Sequence[float] | None = None
+    elevator_hinge: float | None = None
+    vspaero: bool = False
+    wing_baseline: bool = False
+    geometry_only: bool = False
+    skip_spanwise: bool = False
+    skip_refinement: bool = False
+    skip_xfoil: bool = False
+    skip_vsp: bool = False
+    no_library: bool = False
+    vsp_project: str | Path | None = None
+    vsp_thick_set: int = 0
+    vsp_thin_set: int = -1
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    """Paths and stage outcomes from a run, including runs with solver failures."""
+
+    output_dir: Path
+    markdown_report: Path
+    pdf_report: Path
+    models: dict[Path, str]
+    stage_failures: dict[str, int]
+    tables: tuple[Path, ...]
+
+    @property
+    def manifest(self) -> Path:
+        return self.output_dir / "run.json"
+
+    @property
+    def failure_count(self) -> int:
+        return sum(self.stage_failures.values())
+
+    def to_dict(self) -> dict:
+        """Return the JSON representation written to run.json."""
+        return {
+            "schema_version": 1,
+            "status": "completed_with_errors" if self.failure_count else "completed",
+            "failure_count": self.failure_count,
+            "output_dir": str(self.output_dir),
+            "manifest": str(self.manifest),
+            "reports": {"markdown": str(self.markdown_report), "pdf": str(self.pdf_report)},
+            "settings": str(self.output_dir / "settings_used.json"),
+            "models": [{"path": str(path), "name": name} for path, name in self.models.items()],
+            "stages": {name: {"failure_count": count} for name, count in self.stage_failures.items()},
+            "tables": [path.relative_to(self.output_dir).as_posix() for path in self.tables],
+        }
+
+
+def analyze(
+    models: str | Path | Iterable[str | Path],
+    output: str | Path,
+    *,
+    options: AnalysisOptions | None = None,
+) -> AnalysisResult:
+    """Analyze STEP/STL files or directories and write reports, CSVs, and a JSON manifest.
+
+    The output must be a new or empty directory or a new .pdf or .md path.
+    Invalid inputs raise an exception. Solver stage failures are reported in the result.
+    """
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    from Source.config import load_config
+    from Source.pdf_report import render_pdf
+    from Source.run_report import output_paths, write_report
+    from Source.screening import choose_models
+
+    args = options if options is not None else AnalysisOptions()
+    candidates = [models] if isinstance(models, (str, os.PathLike)) else models
+    paths = choose_models(Path(model) for model in candidates)
+    config = load_config(args, paths)
+    project = Path(args.vsp_project).resolve() if args.vsp_project else None
+    if project and args.analysis_scope == "full-airframe" and len(paths) != 1:
+        raise ValueError("Use one CAD reference model per native full-airframe --vsp-project")
+    if args.vspaero:
+        validate_wake_edges(paths, config)
+
+    copies = Counter(path.name for path in paths)
+    named = {path: path.name if copies[path.name] == 1 else f"{i}: {path.name}" for i, path in enumerate(paths, 1)}
+    resolved = dict(
+        config, models=[str(path) for path in named], analysis_scope=args.analysis_scope,
+        vspaero=args.vspaero, wing_baseline=args.wing_baseline, vsp_project=str(project) if project else None,
+        vsp_thick_set=args.vsp_thick_set, vsp_thin_set=args.vsp_thin_set, geometry_only=args.geometry_only,
+        skip_xfoil=args.skip_xfoil, skip_vsp=args.skip_vsp, skip_spanwise=args.skip_spanwise,
+        skip_refinement=args.skip_refinement, no_library=args.no_library, jobs=args.jobs,
+    )
+    settings = json.dumps(resolved, indent=2, allow_nan=False) + "\n"
+    out, report, pdf = output_paths(Path(output))
+    # Claim the output directory even when two callers choose the same empty path.
+    with (out / "settings_used.json").open("x", encoding="utf-8") as file:
+        file.write(settings)
+
+    sections, refinement, stage_failures = run_stages(named, config, out, args, project)
+    write_report(report, out, config, named, refinement, sections, sum(stage_failures.values()))
+    render_pdf(report, pdf)
+    result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
+    result.manifest.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def validate_wake_edges(paths, config):
+    mapping = config.get("vspaero_cad_wakes", {})
+    size = config.get("vspaero_seed_length_mm", 16)
+    if type(size) not in (float, int) or not math.isfinite(size) or size <= 0:
+        raise ValueError("vspaero_seed_length_mm must be positive and finite")
+    for path in paths:
+        groups = mapping.get(path.stem)
+        if path.suffix.lower() not in {".step", ".stp"} or not isinstance(groups, dict) or not groups or any(
+            not isinstance(edges, list) or not edges or any(type(edge) is not int or edge == 0 for edge in edges)
+            for edges in groups.values()
+        ):
+            raise ValueError(f"{path.name} needs a STEP solid and signed CAD wake-edge lists in vspaero_cad_wakes")
+
+
+def run_stages(models, config, out, args, project):
+    if args.vspaero:
+        from Source.cad_vspaero import run_cad_vspaero
+
+        folder = out / "vspaero"
+        failures = run_cad_vspaero(models, config, folder, args)
+        return [folder / "REPORT.md"], [], {"vspaero": failures}
+
+    if config["airframe_solver"] == "avl":
+        from Source.avl_airframe import run_avl_airframe
+
+        folder = out / "avl"
+        failures = run_avl_airframe(models, config, folder, args)
+        return [folder / "REPORT.md"], [], {"avl": failures}
+
+    from Source.run_report import refinement_summary
+    from Source.screening import run_screening
+
+    full_airframe = args.analysis_scope == "full-airframe"
+    baseline = not full_airframe or args.wing_baseline
+    vsp_sets = (args.vsp_thick_set, args.vsp_thin_set)
+    screening = run_screening(
+        models, config, out / "screening", geometry_only=args.geometry_only or not baseline,
+        tip_twist_delta=config["tip_twist_delta_deg"], skip_xfoil=args.skip_xfoil,
+        skip_vsp=args.skip_vsp, no_library=args.no_library,
+        vsp_project=None if full_airframe else project, vsp_sets=vsp_sets,
+    )
+    sections = [out / "screening" / "REPORT.md"]
+    stage_failures = {"screening": screening["failures"]}
+    if full_airframe and not args.geometry_only:
+        from Source.full_airframe import run_full_airframe
+
+        stage_failures["full-airframe"] = run_full_airframe(
+            models, config, out / "full-airframe", jobs=args.jobs,
+            project=project, sets=vsp_sets, pressure=not args.skip_spanwise,
+        )
+        sections.insert(0, out / "full-airframe" / "REPORT.md")
+    if baseline and not (args.geometry_only or args.skip_spanwise):
+        from Source.span_analysis import run_spanwise
+
+        _, errors = run_spanwise(models, config, out / "spanwise", args.jobs)
+        stage_failures["spanwise"] = len(errors)
+        sections.append(out / "spanwise" / "REPORT.md")
+    refinement = []
+    step_models = {path: name for path, name in models.items() if path.suffix.lower() in {".step", ".stp"}}
+    if step_models and not args.skip_refinement:
+        fine_config = dict(config, step_deflection_mm=config["step_deflection_mm"] / 2,
+                           step_angular_deflection_rad=config["step_angular_deflection_rad"] * 2 / 3)
+        fine = run_screening(
+            step_models, fine_config, out / "refinement", geometry_only=args.geometry_only or not baseline,
+            skip_xfoil=True, skip_vsp=True, no_library=True,
+        )
+        stage_failures["refinement"] = fine["failures"]
+        refinement = refinement_summary(screening, fine, out)
+        sections.append(out / "refinement" / "REPORT.md")
+    return sections, refinement, stage_failures

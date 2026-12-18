@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 temp/
 tmp/
+build/
+dist/
+*.egg-info/
