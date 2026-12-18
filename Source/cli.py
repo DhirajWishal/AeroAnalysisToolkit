@@ -59,8 +59,12 @@ def make_parser():
                         help="Concurrent model jobs or native panel cases (default: available logical CPUs)")
     parser.add_argument("--analysis-scope", choices=("full-airframe", "lifting-surfaces"), default="full-airframe",
                         help="Use the full BWB model or run the earlier wing-and-tail workflow")
-    parser.add_argument("--airframe-solver", choices=("vlm", "panel"),
-                        help="Fast full-airframe VLM (default) or VSPAERO with a native --vsp-project")
+    parser.add_argument("--airframe-solver", choices=("vlm", "panel", "avl"),
+                        help="Built-in VLM (default), VSPAERO panel, or MIT AVL using a CAD fit")
+    parser.add_argument("--cg", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                        help="AVL center of gravity in body metres, measured aft from the nose and up from the CAD datum")
+    parser.add_argument("--elevator-hinge", type=float, metavar="X/C",
+                        help="Pitch-control hinge chord fraction across the fitted exposed V-tail for AVL trim")
     parser.add_argument("--vspaero", action="store_true",
                         help="Mesh the whole STEP solid and run VSPAERO with configured CAD wake edges")
     parser.add_argument("--wing-baseline", action="store_true",
@@ -83,8 +87,9 @@ def load_config(args, models=()):
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     previous_forward = config.get("forward_axis", "z")
     previous_up = config.get("up_axis", "y")
-    if args.vspaero:
-        preparation = config.get("vspaero_cad_preparation", {})
+    if args.vspaero or (args.airframe_solver or config.get("airframe_solver")) == "avl":
+        prep_key = "vspaero_cad_preparation" if args.vspaero else "avl_cad_fits"
+        preparation = config.get(prep_key, {})
         presets = [preparation.get(path.stem, {}) for path in models]
         axes = {(preset.get("forward_axis", previous_forward), preset.get("up_axis", previous_up))
                 for preset in presets}
@@ -109,13 +114,28 @@ def load_config(args, models=()):
             config[setting] = value
     config.setdefault("stl_units", "mm")
     config.setdefault("tail_mode", "auto")
-    if args.vspaero and (args.vsp_project or args.skip_vsp or args.wing_baseline or args.airframe_solver == "vlm"
+    if args.vspaero and (args.vsp_project or args.skip_vsp or args.wing_baseline or args.airframe_solver in ("vlm", "avl")
                          or args.analysis_scope != "full-airframe"):
         raise ValueError("--vspaero requires the direct full-airframe STEP workflow with VSPAERO enabled")
     config["airframe_solver"] = ("panel" if args.vspaero else
                                  args.airframe_solver or ("panel" if args.vsp_project else config.get("airframe_solver", "vlm")))
-    if config["airframe_solver"] not in ("vlm", "panel"):
-        raise ValueError("airframe_solver must be vlm or panel")
+    if config["airframe_solver"] not in ("vlm", "panel", "avl"):
+        raise ValueError("airframe_solver must be vlm, panel, or avl")
+    if config["airframe_solver"] == "avl":
+        if args.analysis_scope != "full-airframe" or args.wing_baseline or args.vsp_project:
+            raise ValueError("AVL requires the direct CAD-derived full-airframe workflow")
+        fits = config.get("avl_cad_fits", {})
+        if missing := [p.name for p in models if p.stem not in fits]:
+            raise ValueError(f"No AVL CAD fit configured for {', '.join(missing)}")
+    if args.cg is not None or args.elevator_hinge is not None:
+        if config["airframe_solver"] != "avl":
+            raise ValueError("--cg and --elevator-hinge apply to the AVL workflow")
+        if args.cg is not None and not all(math.isfinite(value) for value in args.cg):
+            raise ValueError("--cg requires finite coordinates in metres")
+        if args.elevator_hinge is not None and (args.cg is None or not 0 < args.elevator_hinge < 1):
+            raise ValueError("--elevator-hinge requires --cg and a chord fraction strictly between zero and one")
+    if config["airframe_solver"] == "avl":
+        config.update(avl_cg_m=args.cg, avl_elevator_hinge=args.elevator_hinge)
     if args.analysis_scope == "full-airframe" and args.vsp_project and config["airframe_solver"] != "panel":
         raise ValueError("A native --vsp-project requires --airframe-solver=panel")
     if (args.analysis_scope == "full-airframe" and config["airframe_solver"] == "panel"
@@ -233,8 +253,9 @@ def refinement_summary(coarse, fine, out):
 
 
 def write_report(path, out, config, models, refinement, sections, failure_count):
-    units = ("The STEP solid is read in its declared CAD units and surface exports use metres."
-             if config.get("vspaero") else f"STL input units are {config['stl_units']}.")
+    units = ("STEP geometry is read in its declared CAD units."
+             if all(model.suffix.lower() in (".step", ".stp") for model in models)
+             else f"STL input units are {config['stl_units']}.")
     lines = [
         "# Aerodynamic analysis report", "",
         f"Speed **{config['speed_m_s']:g} m/s**, altitude **{config['altitude_m']:g} m**, "
@@ -316,6 +337,15 @@ def main():
 
         folder = out / "vspaero"
         failures = run_cad_vspaero(models, config, folder, args)
+        write_report(report, out, resolved, models, [], [folder / "REPORT.md"], failures)
+        render_pdf(report, pdf)
+        print(pdf, flush=True)
+        return int(bool(failures))
+    if config["airframe_solver"] == "avl":
+        from .avl_airframe import run_avl_airframe
+
+        folder = out / "avl"
+        failures = run_avl_airframe(models, config, folder, args)
         write_report(report, out, resolved, models, [], [folder / "REPORT.md"], failures)
         render_pdf(report, pdf)
         print(pdf, flush=True)

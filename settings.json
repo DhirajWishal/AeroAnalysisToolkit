@@ -38,6 +38,16 @@
   ],
   "xfoil": ".tools/xfoil/xfoil.exe",
   "openvsp": ".tools/openvsp/OpenVSP-3.55.0-win64",
+  "avl_executable": ".tools/avl/avl352.exe",
+  "avl_cad_fits": {
+    "Skeleton": {
+      "forward_axis": "-y",
+      "up_axis": "z",
+      "wing_stations_half_span": [0.143, 0.185, 0.26, 0.37, 0.47, 0.54, 0.65, 0.74, 0.86, 0.94, 0.99],
+      "wing_aft_limit_m": 0.59,
+      "fuselage_half_width_m": 0.101
+    }
+  },
   "openvsp_python": [
     "C:\\Users\\RLG Evo\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
   ],

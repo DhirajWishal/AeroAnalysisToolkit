@@ -66,6 +66,18 @@ This workflow meshes the full CAD exterior in FreeCAD and writes the native VSPA
 
 The report compares fixed-wake results at a common incidence on three meshes and checks a relaxed wake on the sweep mesh. The angle sweep starts after a case passes the solver residual and load checks. `vspaero/sensitivity.csv` includes the numerical diagnostics, and each case retains its native history and log. `--geometry-only` exports and checks the meshes without starting the solver. `--skip-refinement` keeps one mesh and its fixed-wake check. The direct workflow uses `vspaero_executable` when configured and otherwise uses `vspaero.exe` from the configured OpenVSP directory.
 
+## CAD-derived cruise estimate with MIT AVL
+
+~~~powershell
+python analysis.py --airframe-solver avl --model Model/Skeleton.step --speed 16 --output results/skeleton-avl-16ms
+~~~
+
+The `Skeleton` AVL fit uses negative CAD Y forward and positive CAD Z up. It fits the wing, V-tail, tip endplates, and equivalent-area fuselage from the STEP shape. Three vortex-lattice grids solve the same required lift. The report combines AVL's Trefftz-plane induced drag with NeuralFoil section drag and a smooth-surface drag buildup. XFOIL cross-checks the main-wing and V-tail section drag near cruise when its executable is available.
+
+Download the official [MIT AVL 3.52 Windows executable](https://web.mit.edu/drela/Public/web/avl/avl352.exe) into `.tools/avl/` or set `avl_executable` in the configuration to another AVL installation. The workflow also uses the existing Python environment and FreeCAD STEP reader.
+
+Use `--cg X Y Z` to set the moment reference in metres, with X aft from the nose, Y spanwise from the centerline, and Z up from the CAD vertical datum. Add `--elevator-hinge X/C` to solve for a symmetric pitch-control deflection on the full fitted V-tail span. Supply the measured CG and hinge fraction. The output includes the neutral-control lift match and the AVL pitch-trim solution when those inputs are provided.
+
 ## Rebuild the local setup
 
 The workspace uses Python 3.12 for the analysis and Python 3.11 for the installed OpenVSP 3.55.0 SDK. Rebuild the Python environment with:
