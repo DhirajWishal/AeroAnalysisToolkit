@@ -1,0 +1,53 @@
+{
+  "forward_axis": "-x",
+  "up_axis": "z",
+  "stl_units": "mm",
+  "tail_mode": "none",
+  "geometry_fit": "wing",
+  "airframe_solver": "vlm",
+  "span_elements": null,
+  "lattice_span": 3,
+  "lattice_chord": 8,
+  "wing_fit": {
+    "stations_fraction": [
+      0.2,
+      0.35,
+      0.55,
+      0.75,
+      0.93
+    ],
+    "minimum_chord_m": null,
+    "aft_limit_m": null,
+    "tip_fraction": 0.991
+  },
+  "tail_fit": {
+    "leading_aft_min_m": null,
+    "trailing_aft_min_m": null,
+    "minimum_chord_m": null,
+    "probe_start_m": null,
+    "probe_stop_m": null,
+    "probe_step_m": null
+  },
+  "tip_twist_delta_deg": [
+    -2,
+    2
+  ],
+  "speed_m_s": 16,
+  "mass_kg": 3,
+  "altitude_m": 0,
+  "n_crit": 9,
+  "alpha_deg": [
+    -6,
+    -4,
+    -2,
+    0,
+    2,
+    4,
+    6,
+    8,
+    10
+  ],
+  "step_deflection_mm": 0.4,
+  "step_angular_deflection_rad": 0.6,
+  "openvsp_python": null
+}
