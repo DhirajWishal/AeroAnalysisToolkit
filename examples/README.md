@@ -20,6 +20,8 @@ The workflow compares fixed wakes on up to three surface meshes and checks a rel
 
 ## AVL
 
-The AVL workflow fits the wing, V-tail, tip endplates, and equivalent-area fuselage. It combines AVL induced drag with NeuralFoil section drag and a smooth-surface drag buildup. XFOIL can cross-check wing and tail section drag.
+The AVL workflow fits the wing, V-tail, tip endplates, and equivalent-area fuselage. It runs NeuralFoil `xxxlarge` and, when configured, XFOIL with 494 panel nodes at each exposed wing and tail station. Both sample the polar in 0.25° steps at the local section Reynolds number and flight Mach number. If the full-resolution XFOIL sweep yields no continuous attached-flow polar around zero lift, the toolkit retries at 279 nodes and falls back to NeuralFoil if needed. Use `--skip-xfoil` to run with NeuralFoil alone.
+
+The section polars calibrate lift slope, zero-lift incidence, and the pitching moment near zero lift before AVL solves the airframe. The drag estimate combines AVL induced drag, interpolated section profile drag, and a smooth-surface drag buildup. `section_calibration.csv` records the solver and adjustments at each station. The method estimates steady attached flow. Trim drag requires deflected-tail polars.
 
 Use `--cg X Y Z` to set the moment reference in body metres, with X aft from the nose, Y spanwise from the centerline, and Z up from the CAD vertical datum. Supply `--elevator-hinge X/C` with the CG to solve for symmetric pitch control across the fitted V-tail.

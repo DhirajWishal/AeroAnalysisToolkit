@@ -83,35 +83,41 @@ def required_lift(rows, refs, settings):
             "wing_L_over_D_at_required_lift": target / drag if drag > 0 else None}
 
 
-def section_polar(foil, angles, re, mach, n_crit, xfoil=None, log_dir=None):
+def section_polar(foil, angles, re, mach, n_crit, xfoil=None, log_dir=None, *,
+                  neuralfoil_model="large", xfoil_panels=279, xfoil_iterations=100, xfoil_timeout=60,
+                  xfoil_start_at=0):
     if xfoil is None:
         result = foil.get_aero_from_neuralfoil(alpha=angles, Re=re, mach=mach, n_crit=n_crit,
-                                             include_360_deg_effects=False)
+                                             model_size=neuralfoil_model, include_360_deg_effects=False)
         return {**result, "alpha": angles}
     return asb.XFoil(
-        airfoil=foil, Re=re, mach=mach, n_crit=n_crit, max_iter=100, timeout=60,
+        airfoil=foil, Re=re, mach=mach, n_crit=n_crit, max_iter=xfoil_iterations, timeout=xfoil_timeout,
+        xfoil_repanel_n_points=xfoil_panels,
         xfoil_command=[str(xfoil)], working_directory=log_dir,
-    ).alpha(angles)
+    ).alpha(angles, start_at=xfoil_start_at)
 
 
-def airfoil_sweep(foil, chord, settings, xfoil: Path | None, log_dir: Path):
+def airfoil_sweep(foil, chord, settings, xfoil: Path | None, log_dir: Path, *, neuralfoil_model="large"):
     atmosphere = conditions(settings)
     speed = settings["speed_m_s"]
     re = float(speed * chord / atmosphere.kinematic_viscosity())
     mach = float(speed / atmosphere.speed_of_sound())
     angles = np.asarray(settings["alpha_deg"], dtype=float)
-    nf = section_polar(foil, angles, re, mach, settings["n_crit"])
+    nf = section_polar(foil, angles, re, mach, settings["n_crit"], neuralfoil_model=neuralfoil_model)
     rows = [dict(solver="NeuralFoil", alpha_deg=a, CL=l, CD=d, Cm=m, confidence=c, reynolds=re, mach=mach)
             for a, l, d, m, c in zip(angles, nf["CL"], nf["CD"], nf["CM"], nf["analysis_confidence"])]
-    status = "XFOIL executable unavailable"
+    xfoil_rows, status = xfoil_sweep(foil, angles, re, mach, settings["n_crit"], xfoil, log_dir)
+    return [*rows, *xfoil_rows], status
+
+
+def xfoil_sweep(foil, angles, re, mach, n_crit, xfoil, log_dir, **polar_options):
     if xfoil is None:
-        return rows, status
+        return [], "XFOIL executable unavailable"
     log_dir.mkdir(parents=True, exist_ok=True)
     try:
-        result = section_polar(foil, angles, re, mach, settings["n_crit"], xfoil, log_dir.resolve())
-        rows.extend(dict(solver="XFOIL", alpha_deg=a, CL=l, CD=d, Cm=m, reynolds=re, mach=mach)
-                    for a, l, d, m in zip(result["alpha"], result["CL"], result["CD"], result["CM"]))
-        status = f"XFOIL converged at {len(result['alpha'])}/{len(angles)} requested angles"
+        result = section_polar(foil, angles, re, mach, n_crit, xfoil, log_dir.resolve(), **polar_options)
+        rows = [dict(solver="XFOIL", alpha_deg=a, CL=l, CD=d, Cm=m, reynolds=re, mach=mach)
+                for a, l, d, m in zip(result["alpha"], result["CL"], result["CD"], result["CM"])]
     except (asb.XFoil.XFoilError, OSError, RuntimeError, ValueError, KeyError) as error:
-        status = f"XFOIL failed ({error})"
-    return rows, status
+        return [], f"XFOIL failed ({error})"
+    return rows, f"XFOIL converged at {len(rows)}/{len(angles)} requested angles"

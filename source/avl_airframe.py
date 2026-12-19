@@ -1,5 +1,7 @@
 """Run MIT AVL on fitted CAD components and estimate cruise forces."""
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -12,7 +14,7 @@ from aerosandbox.aerodynamics.aero_3D.aero_buildup_submodels.fuselage_aerodynami
 )
 from aerosandbox.library.aerodynamics.viscous import Cf_flat_plate
 
-from .aerodynamics import airfoil_sweep, conditions
+from .aerodynamics import airfoil_sweep, conditions, xfoil_sweep
 from .avl_geometry import fit_outline, fit_avl_airframe
 from .full_airframe import plot_planform, projected_planform
 from .geometry import body_transform
@@ -22,9 +24,24 @@ from .screening import model_tag, plt, write_csv
 GRIDS = {"coarse": (4, (24, 10, 8), 16), "medium": (6, (40, 16, 12), 24),
          "fine": (8, (60, 24, 16), 36)}
 NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
+SECTION_ALPHA_STEP = 0.25
+NEURALFOIL_MODEL = "xxxlarge"
+XFOIL_PANELS = 494  # XFOIL 6.99 caps NPAN at IQX - 6, with IQX = 500.
+XFOIL_RETRY_PANELS = 279
 
 
-def write_airframe(folder, grid, surfaces, body, refs, mach, hinge):
+@dataclass
+class SectionPolar:
+    y: float
+    solver: str
+    data: np.ndarray
+    claf: float
+    incidence_delta_deg: float
+    camber_delta: float
+    neuralfoil_backup: np.ndarray | None = None
+
+
+def write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles=None):
     chord_count, span_counts, body_count = GRIDS[grid]
     lines = ["Airframe CAD fit", f"{mach:.9g}", "0 0 0",
              "{area_m2:.9g} {mac_m:.9g} {span_m:.9g}".format(**refs),
@@ -34,17 +51,27 @@ def write_airframe(folder, grid, surfaces, body, refs, mach, hinge):
     for index, (surface, span_count) in enumerate(zip(surfaces, span_counts)):
         span_lengths = np.linalg.norm(np.diff([section.xyz_le[1:] for section in surface.xsecs], axis=0), axis=1)
         strips = np.maximum(2, np.rint(span_count * span_lengths / span_lengths.sum()).astype(int))
+        surface_profiles = profiles.get(surface.name, {}) if profiles else {}
         lines.extend(["", "SURFACE", surface.name, f"{chord_count} 1",
                       "COMPONENT", str(index + 1), "YDUPLICATE", "0"])
         for j, station in enumerate(surface.xsecs):
-            numbers = [*station.xyz_le, station.chord, station.twist]
+            # The buried wing extension uses the first exposed station's airfoil.
+            polar = surface_profiles.get(j, surface_profiles.get(1))
+            incidence = station.twist + (polar.incidence_delta_deg if polar else 0)
+            numbers = [*station.xyz_le, station.chord, incidence]
             if j < len(strips):
                 numbers.extend((strips[j], 0))
             lines.extend(["SECTION", " ".join(f"{v:.9g}" for v in numbers)])
             if index != 2:
                 foil = foil_folder / f"surface-{index}-station-{j:02d}.dat"
-                np.savetxt(foil, station.airfoil.coordinates, fmt="%.9g", header="CAD section", comments="")
+                coordinates = station.airfoil.coordinates.copy()
+                if polar:
+                    x = coordinates[:, 0]
+                    coordinates[:, 1] += polar.camber_delta * x * (1 - x)
+                np.savetxt(foil, coordinates, fmt="%.9g", header="AVL section", comments="")
                 lines.extend(["AFILE", foil.relative_to(folder).as_posix()])
+                if polar:
+                    lines.extend(["CLAF", f"{polar.claf:.9g}"])
             if index == 1 and hinge is not None:
                 lines.extend(["CONTROL", f"elevator 1 {hinge:.9g} 0 0 0 1"])
     x, z, radius = body.T
@@ -108,58 +135,148 @@ def run_grid(exe, folder, model, grid, angles, target, trim):
             for name, _ in cases]
 
 
-def profile_polars(surfaces, config, folder, xfoil):
-    polars, table = {}, []
-    profile_settings = dict(config, alpha_deg=list(range(-10, 15)))
-    for surface in surfaces[:2]:
-        stations = []
-        for index, station in enumerate(surface.xsecs):
-            if surface.name == "Main wing" and index == 0:
-                continue
-            name = f"{surface.name}-{index:02d}"
-            # Cross-check the midspan profile of each lifting surface in Fortran XFOIL.
-            check = xfoil if index == len(surface.xsecs) // 2 else None
-            rows, _ = airfoil_sweep(station.airfoil, station.chord, profile_settings, check,
-                                    folder / f"xfoil-{name.replace(' ', '-')}")
-            table.extend(dict(surface=surface.name, station=index, y_m=station.xyz_le[1], **row) for row in rows)
-            nf = [row for row in rows if row["solver"] == "NeuralFoil"]
-            data = np.array([[row["CL"], row["CD"], row["confidence"]] for row in nf])
-            attached = np.flatnonzero(np.diff(data[:, 0]) <= 0) + 1
-            branch = next(branch for branch in np.split(np.arange(len(data)), attached)
-                          if np.argmin(np.abs([row["alpha_deg"] for row in nf])) in branch)
-            if len(branch) < 4 or not np.isfinite(data[branch]).all() or np.any(data[branch, 1] <= 0):
-                raise ValueError(f"No usable attached-flow profile polar for {name}")
-            stations.append((float(station.xyz_le[1]), data[branch]))
-        polars[surface.name] = stations
-    # CSV rows need the same schema for NeuralFoil and XFOIL.
-    for row in table:
-        row.setdefault("confidence", None)
+def attached_polar(rows, solver):
+    data = np.array([
+        [row["alpha_deg"], row["CL"], row["CD"], row["Cm"], row.get("confidence", np.nan)]
+        for row in rows if row["solver"] == solver
+    ])
+    if not len(data):
+        return None
+    data = data[np.isfinite(data[:, :4]).all(axis=1) & (data[:, 2] > 0)]
+    data = data[np.argsort(data[:, 0])]
+    # Split at nonconverged angles and reversals in lift. Interpolation must stay on one branch.
+    breaks = np.flatnonzero((np.diff(data[:, 0]) > SECTION_ALPHA_STEP + 0.001) | (np.diff(data[:, 1]) <= 0)) + 1
+    for branch in np.split(data, breaks):
+        if len(branch) < 9 or not branch[0, 1] < 0 < branch[-1, 1]:
+            continue
+        alpha_zero = np.interp(0, branch[:, 1], branch[:, 0])
+        if branch[0, 0] <= alpha_zero - 1 and branch[-1, 0] >= alpha_zero + 1:
+            return branch
+    return None
+
+
+def calibrate_section(station, solver, data, mach):
+    alpha, lift, _, moment, _ = data.T
+    alpha_zero = np.interp(0, lift, alpha)
+    linear = abs(alpha - alpha_zero) <= 2
+    slope, intercept = np.polyfit(np.radians(alpha[linear]), lift[linear], 1)
+    alpha_zero = -intercept / slope
+    cm_zero = np.interp(0, lift, moment)
+
+    # Thin-airfoil Fourier integrals for the CAD camber line. A parabolic change
+    # k*x*(1-x) adds -pi*k/4 to cm and -k/2 radians to the zero-lift angle.
+    theta = np.linspace(0, np.pi, 257)
+    x = (1 - np.cos(theta)) / 2
+    dz_dx = np.gradient(station.airfoil.local_camber(x), x, edge_order=2)
+    cad_alpha_zero = np.trapezoid(dz_dx * (1 - np.cos(theta)), theta) / np.pi
+    cad_cm = np.trapezoid(dz_dx * (np.cos(2 * theta) - np.cos(theta)), theta) / 2
+    # AVL applies its own Prandtl–Glauert correction.
+    beta = np.sqrt(1 - mach**2)
+    claf = slope * beta / (2 * np.pi)
+    camber_delta = (cad_cm - cm_zero * beta) * 4 / np.pi
+    incidence_delta = np.degrees(cad_alpha_zero - camber_delta / 2 - alpha_zero)
+    return SectionPolar(float(station.xyz_le[1]), solver, data, float(claf),
+                        float(incidence_delta), float(camber_delta))
+
+
+def profile_polars(surfaces, config, folder, xfoil, mach, jobs):
+    profile_settings = dict(config, alpha_deg=np.arange(-10, 14 + SECTION_ALPHA_STEP, SECTION_ALPHA_STEP))
+    stations = [(surface.name, index, station) for surface in surfaces[:2]
+                for index, station in enumerate(surface.xsecs) if surface.name != "Main wing" or index != 0]
+
+    def run_station(item):
+        surface, index, station = item
+        name = f"{surface}-{index:02d}"
+        logs = folder / f"xfoil-{name.replace(' ', '-')}"
+        rows, status = airfoil_sweep(station.airfoil, station.chord, profile_settings, None, logs,
+                                    neuralfoil_model=NEURALFOIL_MODEL)
+        neuralfoil_data = attached_polar(rows, "NeuralFoil")
+        xfoil_data = None
+        xfoil_panels = None
+        if xfoil:
+            angles = profile_settings["alpha_deg"]
+            if neuralfoil_data is not None:
+                alpha, lift = neuralfoil_data[:, :2].T
+                # Start the increasing XFOIL sweep near zero lift so it reaches the
+                # working range before it encounters angles near separation.
+                low = np.interp(-0.25, lift, alpha) - SECTION_ALPHA_STEP
+                high = np.interp(1.0, lift, alpha) + SECTION_ALPHA_STEP
+                angles = angles[(angles >= low) & (angles <= high)]
+            attempts = []
+            for panels in (XFOIL_PANELS, XFOIL_RETRY_PANELS):
+                xfoil_rows, status = xfoil_sweep(
+                    station.airfoil, angles, rows[0]["reynolds"], mach, config["n_crit"], xfoil, logs / str(panels),
+                    xfoil_panels=panels, xfoil_iterations=250, xfoil_timeout=150, xfoil_start_at=None,
+                )
+                attempts.append(f"{panels} panels ({status})")
+                rows.extend(dict(**row, xfoil_panels=panels) for row in xfoil_rows)
+                xfoil_data = attached_polar(xfoil_rows, "XFOIL")
+                if xfoil_data is not None:
+                    xfoil_panels = panels
+                    break
+            status = ", ".join(attempts)
+        if xfoil_data is None and neuralfoil_data is None:
+            raise ValueError(f"No continuous attached-flow polar around zero lift for {name}")
+        solver, data = ("NeuralFoil", neuralfoil_data) if xfoil_data is None else ("XFOIL", xfoil_data)
+        polar = calibrate_section(station, solver, data, mach)
+        if xfoil_data is not None:
+            polar.neuralfoil_backup = neuralfoil_data
+        metadata = dict(surface=surface, station=index, y_m=polar.y)
+        samples = [dict(**metadata, **row) for row in rows]
+        diagnostics = dict(**metadata, solver=solver, reynolds=rows[0]["reynolds"], xfoil_panels=xfoil_panels,
+                           claf=polar.claf,
+                           incidence_delta_deg=polar.incidence_delta_deg, camber_delta=polar.camber_delta,
+                           cl_min=data[0, 1], cl_max=data[-1, 1], xfoil_status=status)
+        return polar, samples, diagnostics
+
+    polars = {surface.name: {} for surface in surfaces[:2]}
+    table, calibration = [], []
+    with ThreadPoolExecutor(max_workers=min(jobs, len(stations)) if xfoil else 1) as executor:
+        for polar, rows, diagnostics in executor.map(run_station, stations):
+            polars[diagnostics["surface"]][diagnostics["station"]] = polar
+            table.extend(rows)
+            calibration.append(diagnostics)
     write_csv(folder / "section_polars.csv", table)
-    return polars, table
+    write_csv(folder / "section_calibration.csv", calibration)
+    return polars, table, calibration
 
 
 def profile_drag(strips, polars, root_y, area):
-    integral, confidence, covered = 0.0, 1.0, True
+    integral, confidence, xfoil_area, profile_area = 0.0, None, 0.0, 0.0
     for component, strip in strips:
         if component not in polars:
             continue
         y, cl = abs(strip["Yle"]), strip["cl"]
-        stations = polars[component]
-        ys = [station for station, _ in stations]
+        stations = list(polars[component].values())
+        ys = [station.y for station in stations]
         width = strip["Area"] / strip["Chord"]
         fraction = np.clip((y + width / 2 - root_y) / width, 0, 1) if component == "Main wing" and width else 1
         if fraction == 0 or strip["Area"] <= 0:
             continue
-        j = int(np.clip(np.searchsorted(ys, y), 1, len(ys) - 1))
-        ratio = np.clip((y - ys[j - 1]) / (ys[j] - ys[j - 1]), 0, 1)
-        for weight, (_, data) in zip((1 - ratio, ratio), stations[j - 1:j + 1]):
+        j = int(np.searchsorted(ys, y))
+        if j == 0 or j == len(ys):
+            neighbors = [(1.0, stations[0 if j == 0 else -1])]
+        else:
+            ratio = (y - ys[j - 1]) / (ys[j] - ys[j - 1])
+            neighbors = [(1 - ratio, stations[j - 1]), (ratio, stations[j])]
+        for weight, station in neighbors:
             if weight <= 0:
                 continue
-            lift, drag, score = data.T
-            covered &= lift[0] <= cl <= lift[-1]
-            integral += fraction * weight * strip["Area"] * np.interp(cl, lift, drag)
-            confidence = min(confidence, float(np.interp(cl, lift, score)))
-    return float(integral / area) if covered else None, confidence
+            data, solver = station.data, station.solver
+            if not data[0, 1] <= cl <= data[-1, 1]:
+                data, solver = station.neuralfoil_backup, "NeuralFoil"
+                if data is None or not data[0, 1] <= cl <= data[-1, 1]:
+                    return None, None, None
+            _, lift, drag, _, score = data.T
+            weight_area = fraction * weight * strip["Area"]
+            profile_area += weight_area
+            integral += weight_area * np.interp(cl, lift, drag)
+            if solver == "XFOIL":
+                xfoil_area += weight_area
+            else:
+                value = float(np.interp(cl, lift, score))
+                confidence = value if confidence is None else min(confidence, value)
+    return float(integral / area), confidence, float(xfoil_area / profile_area) if profile_area else None
 
 
 def body_drag(mesh, surfaces, body, refs, speed, kinematic_viscosity):
@@ -190,43 +307,38 @@ def evaluate(name, totals, strips, profiles, drag, refs, q_area, root_y):
     induced = totals["CDff"]
     if not -1e-5 <= induced < 0.4 or abs(totals["CLtot"]) > 3 or abs(totals["CYtot"]) > 0.005:
         raise ValueError(f"AVL forces failed the attached, symmetric flow check for {name}")
-    profile, confidence = profile_drag(strips, profiles, root_y, refs["area_m2"])
     if name == "trim":
         # Deflected-tail profile data are needed for a viscous trim drag estimate.
-        profile, confidence = None, None
+        profile, confidence, xfoil_fraction = None, None, None
+    else:
+        profile, confidence, xfoil_fraction = profile_drag(strips, profiles, root_y, refs["area_m2"])
     cd = None if profile is None else induced + profile + drag["cd_body_est"] + drag["cd_other_est"]
     return dict(case=name, alpha_deg=totals["Alpha"], CL=totals["CLtot"], Cm=totals["Cmtot"],
                 lift_N=totals["CLtot"] * q_area, CD_induced=induced, CD_profile=profile,
                 CD_body_est=drag["cd_body_est"], CD_other_est=drag["cd_other_est"], CD_est=cd,
                 drag_est_N=cd * q_area if cd is not None else None,
                 LD_est=totals["CLtot"] / cd if cd and cd > 0 else None,
-                min_profile_confidence=confidence, elevator_deg=totals.get("elevator"))
+                min_profile_confidence=confidence, elevator_deg=totals.get("elevator"),
+                xfoil_profile_area_fraction=xfoil_fraction)
 
 
 def xfoil_comparison(polars, strips, profiles):
     comparisons = []
-    for surface in profiles:
-        xfoil = [row for row in polars if row["surface"] == surface and row["solver"] == "XFOIL"]
-        if not xfoil:
+    for surface, stations in profiles.items():
+        station = min(stations, key=lambda index: abs(index - (max(stations) + 1) // 2))
+        polar = stations[station]
+        if polar.solver != "XFOIL" or polar.neuralfoil_backup is None:
             continue
-        y = xfoil[0]["y_m"]
+        rows = [row for row in polars if row["surface"] == surface and row["station"] == station]
+        xfoil, neuralfoil = polar.data, polar.neuralfoil_backup
         loads = sorted((strip["Yle"], strip["cl"]) for part, strip in strips
                        if part == surface and strip["Yle"] >= 0)
-        cl = float(np.interp(y, *np.asarray(loads).T))
-        _, polar = min(profiles[surface], key=lambda station: abs(station[0] - y))
-        lift, cd, _ = polar.T
-        if not lift[0] <= cl <= lift[-1]:
+        cl = float(np.interp(polar.y, *np.asarray(loads).T))
+        if not all(data[0, 1] <= cl <= data[-1, 1] for data in (xfoil, neuralfoil)):
             continue
-        lower = [row for row in xfoil if row["CL"] <= cl and -8 <= row["alpha_deg"] <= 9]
-        upper = [row for row in xfoil if row["CL"] >= cl and -8 <= row["alpha_deg"] <= 9]
-        if not lower or not upper:
-            continue
-        a, b = max(lower, key=lambda row: row["CL"]), min(upper, key=lambda row: row["CL"])
-        if b["alpha_deg"] < a["alpha_deg"]:
-            continue
-        xcd = np.interp(cl, [a["CL"], b["CL"]], [a["CD"], b["CD"]])
-        comparisons.append(dict(surface=surface, CL=cl, reynolds=a["reynolds"],
-                                NeuralFoil_CD=float(np.interp(cl, lift, cd)), XFOIL_CD=float(xcd)))
+        comparisons.append(dict(surface=surface, CL=cl, reynolds=rows[0]["reynolds"],
+                                NeuralFoil_CD=float(np.interp(cl, neuralfoil[:, 1], neuralfoil[:, 2])),
+                                XFOIL_CD=float(np.interp(cl, xfoil[:, 1], xfoil[:, 2]))))
     return comparisons
 
 
@@ -262,18 +374,24 @@ def analyze(model, folder, config, args):
     target = config["mass_kg"] * 9.80665 / q_area
     hinge = config["avl_elevator_hinge"]
     grids = ("medium",) if args.skip_refinement or args.geometry_only else GRIDS
-    models = {grid: write_airframe(folder, grid, surfaces, body, refs, mach, hinge) for grid in grids}
     (folder / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
     if args.geometry_only:
+        write_airframe(folder, "medium", surfaces, body, refs, mach, hinge)
         return refs, target, {}, []
     if not config["avl_executable"]:
         raise ValueError("Configure avl_executable to run AVL")
     exe = Path(config["avl_executable"])
     if not exe.is_file():
         raise ValueError(f"AVL executable is unavailable at {exe}")
+    if mach >= 1:
+        raise ValueError("AVL section calibration requires subsonic flow")
     xfoil_path = Path(config["xfoil"]) if config["xfoil"] else None
     xfoil = xfoil_path if xfoil_path and xfoil_path.is_file() and not args.skip_xfoil else None
-    profiles, section_rows = profile_polars(surfaces, config, folder, xfoil)
+    profiles, section_rows, calibration = profile_polars(surfaces, config, folder, xfoil, mach, args.jobs)
+    refs["section_solver_counts"] = {solver: sum(row["solver"] == solver for row in calibration)
+                                     for solver in ("XFOIL", "NeuralFoil")}
+    (folder / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
+    models = {grid: write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles) for grid in grids}
     drag = body_drag(mesh, surfaces, body, refs, speed, viscosity)
     (folder / "drag_assumptions.json").write_text(json.dumps(drag, indent=2) + "\n", encoding="utf-8")
     all_cases, comparison = {}, []
@@ -371,13 +489,23 @@ def describe(folder, name, config, refs, target, grids, comparison):
                   "to calculate a trim deflection."]
     else:
         lines += ["", "Cm is evaluated at the supplied CG with the controls neutral."]
-    lines += ["", f"The finest cruise case has a minimum interpolated section-polar confidence of "
-              f"**{cruise[-1]['min_profile_confidence']:.2f}**. The drag calculation uses NeuralFoil profile polars "
-              "and the body and residual wetted-area estimates. Outside the attached section-polar data, drag is omitted."]
+    counts = refs["section_solver_counts"]
+    lines += ["", f"XFOIL calibrated **{counts['XFOIL']}** exposed sections and NeuralFoil calibrated "
+              f"**{counts['NeuralFoil']}**. Each calibration uses the section Reynolds number, flight Mach number, "
+              "and the lift slope, zero-lift angle, and pitching moment near zero lift."]
+    xfoil_fraction = cruise[-1]["xfoil_profile_area_fraction"]
+    if xfoil_fraction is not None:
+        lines += ["", f"XFOIL supplies **{xfoil_fraction:.0%}** of the area-weighted section drag lookups on the finest "
+                  "cruise lattice."]
+        confidence = cruise[-1]["min_profile_confidence"]
+        if confidence is not None:
+            lines[-1] += f" The minimum NeuralFoil confidence among the remaining lookups is **{confidence:.2f}**."
+    lines += ["", "Profile drag is interpolated at AVL’s strip lift coefficients and added to the induced drag and "
+              "wetted-area estimates. The drag estimate is omitted when neither attached-flow polar covers a strip."]
     if comparison:
         lines += ["", "### Sectional drag cross-check", "",
                   "Each comparison uses the local lift coefficient from the finest AVL cruise case and the Reynolds number "
-                  "at the midspan section of the corresponding fitted surface.", "",
+              "at the middle fitted station of the corresponding surface.", "",
                   "| Section | Reynolds number | Local CL | NeuralFoil CD | XFOIL CD |",
                   "|---|---:|---:|---:|---:|"]
         lines.extend(f"| {row['surface']} | {row['reynolds']:,.0f} | {row['CL']:+.3f} | "
@@ -386,7 +514,8 @@ def describe(folder, name, config, refs, target, grids, comparison):
     lines += ["", "### Angle sweep", "",
               f"[Angle sweep]({prefix}/polar.png)", "",
               f"[Sweep data]({prefix}/polar.csv) · [Cruise mesh sensitivity]({prefix}/cruise_sensitivity.csv) · "
-              f"[Section polars]({prefix}/section_polars.csv) · [Drag assumptions]({prefix}/drag_assumptions.json) · "
+              f"[Section polars]({prefix}/section_polars.csv) · [Section calibration]({prefix}/section_calibration.csv) · "
+              f"[Drag assumptions]({prefix}/drag_assumptions.json) · "
               f"[AVL geometry]({prefix}/airframe-{finest}.avl) · [AVL solver log]({prefix}/{finest}/solver.log)"]
     return lines
 
@@ -394,8 +523,9 @@ def describe(folder, name, config, refs, target, grids, comparison):
 def run_avl_airframe(models, config, out, args):
     out.mkdir()
     lines = ["# CAD-derived AVL analysis", "",
-             "MIT AVL 3.52 solves the coupled inviscid lifting-surface and slender-body model. "
-             "Trefftz-plane induced drag is combined with section profile polars and a smooth-surface drag buildup. "
+             "MIT AVL 3.52 solves the coupled lifting-surface and slender-body model with section lift-slope, "
+             "incidence, and camber adjustments derived from the section polars. "
+             "Trefftz-plane induced drag is combined with section profile drag and a smooth-surface drag buildup. "
              "The estimates cover steady attached flow. Separation, junction pressure drag, propeller effects "
              "and flight-test validation are outside the analysis. [MIT AVL](https://web.mit.edu/drela/Public/web/avl/)", ""]
     failures = []
