@@ -67,11 +67,28 @@ The aerodynamic models assume attached flow. The built-in lattice mirrors the fi
 
 ## Use from an agent or Python
 
-```sh
-aero-analysis --model results/wing.stl --stl-units m --output results/wing-agent --json
+Submit a complete run as a JSON object. `models` accepts a path or an array of paths. `options` uses the field names from `AnalysisOptions`, and `options.config` accepts either an inline settings object or a configuration file path.
+
+```json
+{
+  "models": ["results/wing.stl"],
+  "output": "results/wing-agent",
+  "options": {
+    "stl_units": "m",
+    "alpha": [-4, 0, 4, 8],
+    "config": {"speed_m_s": 16, "mass_kg": 2}
+  }
+}
 ```
 
-With `--json`, stdout contains the same versioned JSON object as `run.json`. Progress goes to stderr. Exit code **0** means all requested stages completed, **1** means a stage reported failures and available results were retained, and **2** means the command could not complete the run. Check `status` and `stages` before consuming results. The `tables` array lists available CSV paths relative to `output_dir`. Report and settings paths are absolute. Tables with a `model` column use the model `name` from the manifest.
+```sh
+aero-analysis --request run-request.json
+cat run-request.json | aero-analysis --request -
+```
+
+Relative paths resolve from the request file's directory, or from the working directory when reading stdin. Tool paths in a separate config file resolve from that file's directory. From Python, pass a decoded object to `source.analyze_request(request)` and set `base_dir` if the paths should resolve from another directory.
+
+With `--request`, or with regular flags and `--json`, stdout contains the same versioned JSON object as `run.json`. Progress goes to stderr. Exit code **0** means all requested stages completed, **1** means a stage reported failures and available results were retained, and **2** means the command could not complete the run. Check `status` and `stages` before consuming results. The `tables` array lists available CSV paths relative to `output_dir`. Report and settings paths are absolute. Tables with a `model` column use the model `name` from the manifest.
 
 ```python
 from source import AnalysisOptions, analyze

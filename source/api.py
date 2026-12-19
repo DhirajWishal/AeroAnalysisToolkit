@@ -1,12 +1,12 @@
 """Run analyses from Python and locate the generated data."""
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 import json
 import math
 import os
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 
 def available_cpu_count() -> int:
@@ -24,7 +24,7 @@ def available_cpu_count() -> int:
 class AnalysisOptions:
     """Overrides for the flight conditions, geometry fit, and solver."""
 
-    config: str | Path | None = None
+    config: str | Path | Mapping[str, object] | None = None
     forward: str | None = None
     up: str | None = None
     stl_units: str | None = None
@@ -98,10 +98,12 @@ def analyze(
     output: str | Path,
     *,
     options: AnalysisOptions | None = None,
+    base_dir: str | Path | None = None,
 ) -> AnalysisResult:
     """Analyze STEP/STL files or directories and write reports, CSVs, and a JSON manifest.
 
     The output must be a new or empty directory or a new .pdf or .md path.
+    Relative paths resolve from base_dir, which defaults to the working directory.
     Invalid inputs raise an exception. Solver stage failures are reported in the result.
     """
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -111,11 +113,14 @@ def analyze(
     from source.run_report import output_paths, write_report
     from source.screening import choose_models
 
+    base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
     args = options if options is not None else AnalysisOptions()
+    project = (base / args.vsp_project).resolve() if args.vsp_project else None
+    if project is not None:
+        args = replace(args, vsp_project=project)
     candidates = [models] if isinstance(models, (str, os.PathLike)) else models
-    paths = choose_models(Path(model) for model in candidates)
-    config = load_config(args, paths)
-    project = Path(args.vsp_project).resolve() if args.vsp_project else None
+    paths = choose_models(base / model for model in candidates)
+    config = load_config(args, paths, base=base)
     if project and args.analysis_scope == "full-airframe" and len(paths) != 1:
         raise ValueError("Use one CAD reference model per native full-airframe --vsp-project")
     if args.vspaero:
@@ -131,7 +136,7 @@ def analyze(
         skip_refinement=args.skip_refinement, no_library=args.no_library, jobs=args.jobs,
     )
     settings = json.dumps(resolved, indent=2, allow_nan=False) + "\n"
-    out, report, pdf = output_paths(Path(output))
+    out, report, pdf = output_paths(base / output)
     # Claim the output directory even when two callers choose the same empty path.
     with (out / "settings_used.json").open("x", encoding="utf-8") as file:
         file.write(settings)
@@ -142,6 +147,31 @@ def analyze(
     result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
     result.manifest.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
     return result
+
+
+def analyze_request(request: Mapping[str, object], *, base_dir: str | Path | None = None) -> AnalysisResult:
+    """Run a JSON-compatible object with models, output, and optional AnalysisOptions fields."""
+    if not isinstance(request, Mapping):
+        raise ValueError("The analysis request must be a JSON object")
+    unknown = request.keys() - {"models", "output", "options"}
+    if unknown:
+        names = ", ".join(sorted(map(str, unknown)))
+        raise ValueError(f"Unknown analysis request fields ({names})")
+    models, output = request.get("models"), request.get("output")
+    candidates = [models] if isinstance(models, str) else models
+    if not isinstance(candidates, list) or not candidates or not all(
+        isinstance(path, str) and path.strip() for path in candidates
+    ):
+        raise ValueError("models must be a path or a nonempty array of paths")
+    if not isinstance(output, str) or not output.strip():
+        raise ValueError("output must be a nonempty path")
+    options = request.get("options", {})
+    if not isinstance(options, Mapping):
+        raise ValueError("options must be a JSON object")
+    for option in fields(AnalysisOptions):
+        if type(option.default) is bool and option.name in options and type(options[option.name]) is not bool:
+            raise ValueError(f"options.{option.name} must be a JSON boolean")
+    return analyze(candidates, output, options=AnalysisOptions(**options), base_dir=base_dir)
 
 
 def validate_wake_edges(paths, config):

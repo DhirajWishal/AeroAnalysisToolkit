@@ -3,20 +3,24 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
-from .api import AnalysisOptions, analyze, available_cpu_count
+from .api import AnalysisOptions, analyze, analyze_request
 
 
-def make_parser(default_config=None):
+def make_parser():
     parser = argparse.ArgumentParser(
         prog="aero-analysis",
         description="AeroAnalysisToolkit estimates geometry and aerodynamics from STEP or STL models.",
         epilog="Example: aero-analysis --model wing.stl --stl-units m --speed 16 --output results/wing",
+        argument_default=argparse.SUPPRESS,
     )
-    parser.add_argument("--model", required=True, action="append", type=Path,
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--model", action="append", type=Path,
                         help="STEP/STL file or directory. Repeat for multiple inputs.")
-    parser.add_argument("--config", type=Path, default=default_config, help="JSON overrides for the toolkit defaults")
-    parser.add_argument("--output", "--out", required=True, type=Path,
+    inputs.add_argument("--request", metavar="FILE", help="Read a complete JSON request from FILE or - for stdin")
+    parser.add_argument("--config", type=Path, help="JSON overrides for the toolkit defaults")
+    parser.add_argument("--output", "--out", type=Path,
                         help="Empty or new output directory, or a new .pdf or .md report path")
     parser.add_argument("--forward", type=str.lower, help="CAD nose axis (toolkit default -x). Use --forward=-x for a negative axis.")
     parser.add_argument("--up", type=str.lower, help="CAD up axis (toolkit default +z). Use --up=-z for a negative axis.")
@@ -40,9 +44,9 @@ def make_parser(default_config=None):
                         help="Vortex-lattice strips per spanwise CAD interval (default: 3)")
     parser.add_argument("--lattice-chord", type=int, metavar="N",
                         help="Vortex-lattice panels per chord (default: 8)")
-    parser.add_argument("--jobs", type=int, default=available_cpu_count(),
+    parser.add_argument("--jobs", type=int,
                         help="Concurrent model jobs or native panel cases (default: available logical CPUs)")
-    parser.add_argument("--analysis-scope", choices=("full-airframe", "lifting-surfaces"), default="full-airframe",
+    parser.add_argument("--analysis-scope", choices=("full-airframe", "lifting-surfaces"),
                         help="Use the coupled full-airframe fit or the main-wing and optional V-tail workflow")
     parser.add_argument("--airframe-solver", choices=("vlm", "panel", "avl"),
                         help="Built-in VLM (default), VSPAERO panel, or MIT AVL using a CAD fit")
@@ -61,24 +65,38 @@ def make_parser(default_config=None):
     parser.add_argument("--skip-vsp", action="store_true", help="Skip OpenVSP/VSPAERO")
     parser.add_argument("--no-library", action="store_true", help="Skip the optional airfoil library")
     parser.add_argument("--vsp-project", type=Path, help="Optional native OpenVSP project")
-    parser.add_argument("--vsp-thick-set", type=int, default=0)
-    parser.add_argument("--vsp-thin-set", type=int, default=-1)
+    parser.add_argument("--vsp-thick-set", type=int)
+    parser.add_argument("--vsp-thin-set", type=int)
     parser.add_argument("--json", action="store_true", help="Print the run manifest as JSON on stdout")
     return parser
 
 
 def main(argv=None, *, default_config=None):
-    parser = make_parser(default_config)
+    parser = make_parser()
     args = vars(parser.parse_args(argv))
-    models, output, json_output = (args.pop(key) for key in ("model", "output", "json"))
+    models, output, request_path = (args.pop(key, None) for key in ("model", "output", "request"))
+    json_output = args.pop("json", False) or request_path is not None
     try:
-        result = analyze(models, output, options=AnalysisOptions(**args))
-    except ModuleNotFoundError as error:
-        parser.error(f"{error}. Install AeroAnalysisToolkit with python -m pip install .")
-    except (OSError, KeyError, TypeError, ValueError) as error:
+        if request_path is None:
+            if output is None:
+                parser.error("the following arguments are required with --model: --output")
+            args.setdefault("config", default_config)
+            result = analyze(models, output, options=AnalysisOptions(**args))
+        else:
+            if args or output is not None:
+                raise ValueError("Put analysis options and output inside the --request object")
+            path = Path(request_path).resolve() if request_path != "-" else None
+            request = json.loads(path.read_text(encoding="utf-8-sig")) if path else json.load(sys.stdin)
+            if default_config is not None and isinstance(request, dict) and isinstance(request.get("options", {}), dict):
+                request = dict(request, options={"config": default_config, **request.get("options", {})})
+            result = analyze_request(request, base_dir=path.parent if path else None)
+    except (OSError, KeyError, TypeError, ValueError, ModuleNotFoundError) as error:
+        message = str(error)
+        if isinstance(error, ModuleNotFoundError):
+            message += ". Install AeroAnalysisToolkit with python -m pip install ."
         if json_output:
-            print(json.dumps({"schema_version": 1, "status": "error", "error": str(error)}))
+            print(json.dumps({"schema_version": 1, "status": "error", "error": message}))
             return 2
-        parser.error(str(error))
+        parser.error(message)
     print(json.dumps(result.to_dict()) if json_output else result.pdf_report, flush=True)
     return int(bool(result.failure_count))

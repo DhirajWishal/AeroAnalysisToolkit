@@ -1,5 +1,6 @@
 """Resolve and validate analysis settings."""
 
+from collections.abc import Mapping
 import json
 import math
 import os
@@ -7,7 +8,7 @@ from pathlib import Path
 from shutil import which
 
 
-def load_config(args, models=()):
+def load_config(args, models=(), *, base=None):
     from .geometry import STL_UNITS, body_transform
 
     package_dir = Path(__file__).resolve().parent
@@ -15,10 +16,14 @@ def load_config(args, models=()):
     if not defaults.is_file():
         defaults = package_dir.parent / "data" / "defaults.json"
     config = json.loads(defaults.read_text(encoding="utf-8"))
-    base = Path.cwd()
+    base = Path.cwd() if base is None else base
     if args.config is not None:
-        path = Path(args.config).resolve()
-        overrides = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(args.config, Mapping):
+            overrides = dict(args.config)
+        else:
+            path = (base / args.config).resolve()
+            overrides = json.loads(path.read_text(encoding="utf-8-sig"))
+            base = path.parent
         if not isinstance(overrides, dict):
             raise ValueError("The settings file must contain a JSON object")
         for key in ("wing_fit", "tail_fit"):
@@ -27,7 +32,6 @@ def load_config(args, models=()):
                     raise ValueError(f"{key} must be a JSON object")
                 overrides[key] = dict(config[key], **overrides[key])
         config.update(overrides)
-        base = path.parent
     for key in ("avl_cad_fits", "vspaero_cad_wakes", "vspaero_cad_preparation"):
         if not isinstance(config.get(key, {}), dict):
             raise ValueError(f"{key} must be a JSON object keyed by model stem")
