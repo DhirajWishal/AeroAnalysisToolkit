@@ -83,14 +83,24 @@ def required_lift(rows, refs, settings):
             "wing_L_over_D_at_required_lift": target / drag if drag > 0 else None}
 
 
+def section_polar(foil, angles, re, mach, n_crit, xfoil=None, log_dir=None):
+    if xfoil is None:
+        result = foil.get_aero_from_neuralfoil(alpha=angles, Re=re, mach=mach, n_crit=n_crit,
+                                             include_360_deg_effects=False)
+        return {**result, "alpha": angles}
+    return asb.XFoil(
+        airfoil=foil, Re=re, mach=mach, n_crit=n_crit, max_iter=100, timeout=60,
+        xfoil_command=[str(xfoil)], working_directory=log_dir,
+    ).alpha(angles)
+
+
 def airfoil_sweep(foil, chord, settings, xfoil: Path | None, log_dir: Path):
     atmosphere = conditions(settings)
     speed = settings["speed_m_s"]
     re = float(speed * chord / atmosphere.kinematic_viscosity())
     mach = float(speed / atmosphere.speed_of_sound())
     angles = np.asarray(settings["alpha_deg"], dtype=float)
-    nf = foil.get_aero_from_neuralfoil(alpha=angles, Re=re, mach=mach,
-                                     n_crit=settings["n_crit"], include_360_deg_effects=False)
+    nf = section_polar(foil, angles, re, mach, settings["n_crit"])
     rows = [dict(solver="NeuralFoil", alpha_deg=a, CL=l, CD=d, Cm=m, confidence=c, reynolds=re, mach=mach)
             for a, l, d, m, c in zip(angles, nf["CL"], nf["CD"], nf["CM"], nf["analysis_confidence"])]
     status = "XFOIL executable unavailable"
@@ -98,10 +108,7 @@ def airfoil_sweep(foil, chord, settings, xfoil: Path | None, log_dir: Path):
         return rows, status
     log_dir.mkdir(parents=True, exist_ok=True)
     try:
-        result = asb.XFoil(
-            airfoil=foil, Re=re, mach=mach, n_crit=settings["n_crit"], max_iter=100,
-            timeout=60, xfoil_command=[str(xfoil)], working_directory=str(log_dir.resolve()),
-        ).alpha(angles)
+        result = section_polar(foil, angles, re, mach, settings["n_crit"], xfoil, log_dir.resolve())
         rows.extend(dict(solver="XFOIL", alpha_deg=a, CL=l, CD=d, Cm=m, reynolds=re, mach=mach)
                     for a, l, d, m in zip(result["alpha"], result["CL"], result["CD"], result["CM"]))
         status = f"XFOIL converged at {len(result['alpha'])}/{len(angles)} requested angles"

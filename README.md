@@ -12,7 +12,25 @@ python examples/make_wing.py results/wing.stl
 aero-analysis --model results/wing.stl --stl-units m --speed 16 --mass 2 --output results/wing
 ```
 
-The example is a 1.5 m span rectangular NACA 0012 wing. The command writes PDF and Markdown reports, CAD and solver plots, CSV tables, and resolved settings. Use `python -m aero_analysis_toolkit` wherever the console script is unavailable. To run from a checkout with the pinned dependencies already installed, use the module command at the repository root.
+The example is a 1.5 m span rectangular NACA 0012 wing. The command writes PDF and Markdown reports, CAD and solver plots, CSV tables, and resolved settings. Use `python -m source` wherever the console script is unavailable.
+
+## Recommend airfoils
+
+Supply the section Reynolds number and target section lift coefficient for each design point. Compute Reynolds number as `speed × local chord / kinematic viscosity`. Use the local lift target from the wing loading when available. The example weights the first point three times as heavily as the second and limits thickness and quarter-chord pitching moment.
+
+```sh
+python -m source.recommend_airfoils --point 250000 0.50 --point 120000 0.80 --weights 3 1 --thickness 9 14 --cm -0.10 0.02 --csv results/airfoil-ranking.csv
+```
+
+After installation, use `aero-recommend-airfoils` with the same arguments. The first ranked airfoil has the lowest weighted mean section drag coefficient among candidates that meet every constraint. The solver interpolates each target on the first rising lift bracket with two adjacent valid samples. The terminal shows the top ranks and the reasons candidates were excluded. The optional CSV path must be new and receives one row per qualifying airfoil and operating point, including incidence, drag, pitching moment, and NeuralFoil confidence when available. Exit status `1` means no candidate qualified.
+
+The default solver is NeuralFoil. Use `--alpha MIN MAX`, `--alpha-step`, `--mach`, and `--n-crit` to set shared sweep and flow parameters. Use `--min-confidence` to set the NeuralFoil confidence threshold for both samples in a bracket. For an XFOIL check, use `--solver xfoil` and provide the executable via `--xfoil`, `AERO_XFOIL`, or `PATH`. Repeat `--pattern` to screen specific files. Both solvers evaluate two-dimensional sections. Wing loading, trim, and stall still require separate analysis.
+
+```sh
+python -m source.recommend_airfoils --point 250000 0.50 --solver xfoil --xfoil .tools/xfoil/xfoil.exe --pattern sd7037.dat --pattern e387.dat --alpha 0 4
+```
+
+The checkout includes the coordinates under `data/airfoils/coord_seligFmt`. To refresh the library, extract the [UIUC Selig-format ZIP](https://m-selig.ae.illinois.edu/ads/archives/coord_seligFmt.zip) under `data/airfoils`. Use `--database` or `AERO_AIRFOIL_FOLDER` for another directory, including when running an installed wheel outside the checkout. [UIUC Airfoil Coordinates Database](https://m-selig.ae.illinois.edu/ads/coord_database.html)
 
 ## Analyze your models
 
@@ -44,7 +62,7 @@ aero-analysis --model results/wing.stl --stl-units m --output results/wing-agent
 With `--json`, stdout contains the same versioned JSON object as `run.json`. Progress goes to stderr. Exit code **0** means all requested stages completed, **1** means a stage reported failures and available results were retained, and **2** means the command could not complete the run. Check `status` and `stages` before consuming results. The `tables` array lists available CSV paths relative to `output_dir`. Report and settings paths are absolute. Tables with a `model` column use the model `name` from the manifest.
 
 ```python
-from aero_analysis_toolkit import AnalysisOptions, analyze
+from source import AnalysisOptions, analyze
 
 result = analyze(
     "results/wing.stl",
@@ -73,7 +91,7 @@ print(result.failure_count, result.manifest)
 
 ## Configure external tools
 
-STL screening, the built-in lattice, and the Python lifting-surface solvers use the installed Python dependencies. A JSON file supplied with `--config` or `AnalysisOptions(config=...)` overrides the [bundled defaults](source/data/defaults.json). An override file can contain just the settings you need. Relative tool paths resolve from the configuration file's directory. Absolute paths and executable names on `PATH` are also supported for executable settings.
+STL screening, the built-in lattice, and the Python lifting-surface solvers use the installed Python dependencies. A JSON file supplied with `--config` or `AnalysisOptions(config=...)` overrides the [bundled defaults](data/defaults.json). An override file can contain just the settings you need. Relative tool paths resolve from the configuration file's directory. Absolute paths and executable names on `PATH` are also supported for executable settings.
 
 | Setting | Purpose |
 | --- | --- |

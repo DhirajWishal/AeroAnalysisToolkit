@@ -12,12 +12,16 @@ dynamic = ["dependencies"]
 
 [project.scripts]
 aero-analysis = "source.cli:main"
+aero-recommend-airfoils = "source.recommend_airfoils:main"
 
 [tool.setuptools]
-packages = [ "source"]
+packages = ["source", "source.data"]
+
+[tool.setuptools.package-dir]
+"source.data" = "data"
 
 [tool.setuptools.package-data]
-source = ["data/defaults.json"]
+"source.data" = ["defaults.json"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

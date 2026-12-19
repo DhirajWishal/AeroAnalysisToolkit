@@ -1,4 +1,4 @@
-"""Support python -m aero_analysis_toolkit."""
+"""Support python -m source."""
 
 from .cli import main
 

@@ -38,7 +38,7 @@ class ToolkitTests(unittest.TestCase):
         (self.folder / "Broken.stl").write_text("invalid", encoding="ascii")
         output = self.folder / "batch"
         process = subprocess.run([
-            sys.executable, "-m", "aero_analysis_toolkit", "--model", str(self.folder),
+            sys.executable, "-m", "source", "--model", str(self.folder),
             "--output", str(output), "--stl-units", "m", "--geometry-only", "--json",
         ], capture_output=True, text=True, check=False)
         self.assertEqual(process.returncode, 1, process.stderr)

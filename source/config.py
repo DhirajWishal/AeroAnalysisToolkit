@@ -10,7 +10,10 @@ from shutil import which
 def load_config(args, models=()):
     from .geometry import STL_UNITS, body_transform
 
-    defaults = Path(__file__).with_name("data/defaults.json")
+    package_dir = Path(__file__).resolve().parent
+    defaults = package_dir / "data" / "defaults.json"
+    if not defaults.is_file():
+        defaults = package_dir.parent / "data" / "defaults.json"
     config = json.loads(defaults.read_text(encoding="utf-8"))
     base = Path.cwd()
     if args.config is not None:
