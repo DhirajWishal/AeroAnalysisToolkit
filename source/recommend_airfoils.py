@@ -2,8 +2,10 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from fnmatch import fnmatchcase
+from functools import partial
 import math
 import os
 from pathlib import Path
@@ -80,47 +82,75 @@ def at_target_lift(polar, angles, target_cl, min_confidence):
     return result
 
 
-def rank_airfoils(paths, args, angles, weights, xfoil):
+def rank_one(path, args, angles, weights, xfoil, point_sweeps):
+    try:
+        foil, thickness = read_airfoil(path)
+    except GEOMETRY_ERRORS:
+        return None, "invalid or unsupported coordinates", None
+    if not args.thickness[0] <= thickness <= args.thickness[1]:
+        return None, "thickness outside limits", None
+
+    points = []
+    operating_points = getattr(args, "operating_points", None)
+    for index, ((reynolds, lift), weight) in enumerate(zip(args.point, weights)):
+        sweeps = point_sweeps[path][index] if point_sweeps is not None else (angles,)
+        operating = operating_points[index] if operating_points is not None else {}
+        mach = operating.get("mach", args.mach)
+        n_crit = operating.get("n_crit", args.n_crit)
+        result = None
+        failures = []
+        for sweep in sweeps:
+            try:
+                polar = section_polar(foil, sweep, reynolds, mach, n_crit, xfoil)
+                result = at_target_lift(polar, sweep, lift, args.min_confidence)
+            except SOLVER_ERRORS as error:
+                failures.append(str(error))
+            if result is not None:
+                break
+        if result is None:
+            if len(failures) == len(sweeps):
+                return None, "solver errors", failures[-1]
+            return None, "no valid rising lift bracket", None
+        if not args.cm[0] <= result["CM"] <= args.cm[1]:
+            return None, "pitching moment outside limits", None
+        if operating:
+            result.update(case=operating["case"], section=operating["name"], mach=mach, n_crit=n_crit)
+        points.append(dict(reynolds=reynolds, CL=lift, weight=weight, **result))
+    mean_drag = math.fsum(point["weight"] * point["CD"] for point in points)
+    return (mean_drag, path, thickness, points), None, None
+
+
+def rank_airfoils(paths, args, angles, weights, xfoil, *, workers=1, point_sweeps=None, outcomes=None):
+    paths = list(paths)
+    evaluate = partial(rank_one, args=args, angles=angles, weights=weights, xfoil=xfoil,
+                       point_sweeps=point_sweeps)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(evaluate, paths))
+    else:
+        results = list(map(evaluate, paths))
     ranked = []
     rejected = Counter()
-    for path in paths:
-        try:
-            foil, thickness = read_airfoil(path)
-        except GEOMETRY_ERRORS:
-            rejected["invalid or unsupported coordinates"] += 1
+    for path, (candidate, reason, error) in zip(paths, results):
+        if outcomes is not None:
+            outcomes[path.relative_to(args.database).as_posix()] = reason or "qualified"
+        if candidate is not None:
+            ranked.append(candidate)
             continue
-        if not args.thickness[0] <= thickness <= args.thickness[1]:
-            rejected["thickness outside limits"] += 1
-            continue
-
-        points = []
-        for (reynolds, lift), weight in zip(args.point, weights):
-            try:
-                polar = section_polar(foil, angles, reynolds, args.mach, args.n_crit, xfoil)
-                result = at_target_lift(polar, angles, lift, args.min_confidence)
-            except SOLVER_ERRORS as error:
-                if not rejected["solver errors"]:
-                    print(f"Solver error for {path.name}\n{error}", file=sys.stderr)
-                rejected["solver errors"] += 1
-                break
-            if result is None:
-                rejected["no valid rising lift bracket"] += 1
-                break
-            if not args.cm[0] <= result["CM"] <= args.cm[1]:
-                rejected["pitching moment outside limits"] += 1
-                break
-            points.append(dict(reynolds=reynolds, CL=lift, weight=weight, **result))
-        else:
-            mean_drag = math.fsum(point["weight"] * point["CD"] for point in points)
-            ranked.append((mean_drag, path, thickness, points))
+        if error and not rejected[reason]:
+            print(f"Solver error for {path.name}\n{error}", file=sys.stderr)
+        rejected[reason] += 1
     ranked.sort(key=lambda row: (row[0], row[1].as_posix().casefold(), row[1].as_posix()))
     return ranked, rejected
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--point", action="append", nargs=2, required=True, type=float, metavar=("RE", "CL"),
-                        help="Section Reynolds number and target lift coefficient. Repeat for multiple points.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--point", action="append", nargs=2, type=float, metavar=("RE", "CL"),
+                      help="Section Reynolds number and target lift coefficient. Repeat for multiple points.")
+    mode.add_argument("--target", type=Path, help="JSON target for staged NeuralFoil and XFOIL ranking")
+    parser.add_argument("--output", type=Path, help="New directory for a staged --target run")
     parser.add_argument("--weights", nargs="+", type=float, help="Positive weight for each point (default equal)")
     parser.add_argument("--database", type=Path, help="Directory containing UIUC Selig-format .dat files")
     parser.add_argument("--pattern", action="append", help="Case-insensitive filename glob. Repeat to include multiple patterns.")
@@ -139,6 +169,18 @@ def parse_args(argv):
     parser.add_argument("--top", type=int, default=10, help="Number of ranks to show in the terminal (default 10)")
     parser.add_argument("--csv", type=Path, help="New CSV file with all qualifying airfoils and their operating points")
     args = parser.parse_args(argv)
+
+    if args.target is not None:
+        if args.output is None:
+            parser.error("--target requires --output")
+        for key, value in vars(args).items():
+            if key not in {"target", "output", "top"} and value != parser.get_default(key):
+                parser.error(f"Set {key.replace('_', '-')} in the JSON when using --target")
+        if args.top < 1:
+            parser.error("--top must be positive")
+        return args, None, None, None
+    if args.output is not None:
+        parser.error("--output requires --target")
 
     if any(not (math.isfinite(re) and re > 0 and math.isfinite(lift)) for re, lift in args.point):
         parser.error("Each --point needs a positive finite Reynolds number and a finite lift coefficient")
@@ -186,19 +228,29 @@ def parse_args(argv):
 def write_csv(path, ranked, args):
     fields = ("rank", "airfoil", "solver", "thickness_pct", "weighted_CD", "point", "reynolds", "CL", "weight",
               "mach", "n_crit", "alpha_deg", "CD", "CM", "confidence")
+    if getattr(args, "operating_points", None) is not None:
+        fields += ("case", "section")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
         for rank, (drag, airfoil, thickness, points) in enumerate(ranked, 1):
             for index, point in enumerate(points, 1):
-                writer.writerow(dict(rank=rank, airfoil=airfoil.relative_to(args.database).as_posix(), solver=args.solver,
-                                     thickness_pct=thickness, weighted_CD=drag, point=index, mach=args.mach,
-                                     n_crit=args.n_crit, **point))
+                row = dict(rank=rank, airfoil=airfoil.relative_to(args.database).as_posix(), solver=args.solver,
+                           thickness_pct=thickness, weighted_CD=drag, point=index, mach=args.mach, n_crit=args.n_crit)
+                writer.writerow(row | point)
 
 
 def main(argv=None):
     args, angles, weights, xfoil = parse_args(argv)
+    if args.target is not None:
+        from .airfoil_target import run_target
+
+        try:
+            return run_target(args.target, args.output, args.top)
+        except (OSError, ValueError) as error:
+            print(f"Airfoil target run failed: {error}", file=sys.stderr)
+            return 2
     patterns = [pattern.casefold() for pattern in args.pattern or ["*.dat"]]
     paths = sorted(path for path in args.database.rglob("*") if path.suffix.lower() == ".dat" and path.is_file()
                    and any(fnmatchcase(path.name.casefold(), pattern) for pattern in patterns))

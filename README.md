@@ -32,6 +32,18 @@ python -m source.recommend_airfoils --point 250000 0.50 --solver xfoil --xfoil .
 
 The checkout includes the coordinates under `data/airfoils/coord_seligFmt`. To refresh the library, extract the [UIUC Selig-format ZIP](https://m-selig.ae.illinois.edu/ads/archives/coord_seligFmt.zip) under `data/airfoils`. Use `--database` or `AERO_AIRFOIL_FOLDER` for another directory, including when running an installed wheel outside the checkout. [UIUC Airfoil Coordinates Database](https://m-selig.ae.illinois.edu/ads/coord_database.html)
 
+For a reproducible two-stage screen, use a JSON target such as the [Skeleton MH46 no-tail target](config/skeleton-mh46-no-tail-airfoil-target.json).
+
+```sh
+python -m source.recommend_airfoils --target config/skeleton-mh46-no-tail-airfoil-target.json --output results/skeleton-airfoil-target
+```
+
+The target defines flight conditions, wing bands and drag weights. With `operating_cases`, the script estimates each band’s lift by integrating an elliptical span load sized to the specified aircraft weight and load factor. It computes each band’s Reynolds number from speed, altitude and chord. A single-condition target can instead specify local `target_cl` values directly. Database and executable paths resolve relative to the target.
+
+NeuralFoil screens the entire database, and XFOIL confirms lift and drag around the NeuralFoil lift crossings. Candidates qualify by meeting every operating point. Thickness and pitching-moment cutoffs are optional. The shortlist can include additional profiles with lower incidence or smaller quarter-chord moments, alongside the leaders by weighted drag. The Skeleton target omits a reference airfoil and weights cruise drag at 70% and slow-flight drag at 30%.
+
+Set each solver’s `workers` to control its parallelism. The new output directory receives `neuralfoil.csv`, `xfoil.csv`, and `run.json` with per-case results, ranking and rejection reasons.
+
 ## Analyze your models
 
 - Pass `--model` more than once or point it at a directory to analyze supported files recursively. Inputs in a run share axes, STL units, and flight conditions.

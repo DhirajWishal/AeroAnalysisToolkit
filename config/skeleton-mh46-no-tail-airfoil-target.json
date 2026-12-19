@@ -1,0 +1,41 @@
+{
+  "name": "Skeleton tailless airfoil selection",
+  "source_model": "../model/Skeleton-mh46-no-tail.step",
+  "design_point_source": "Elliptical span loading sized to aircraft weight, integrated over CAD wing bands",
+  "database": "../data/airfoils/coord_seligFmt",
+  "flight": {
+    "altitude_m": 0.0,
+    "mass_kg": 3.0,
+    "span_m": 1.51,
+    "reference_area_m2": 0.3784054886315209,
+    "n_crit": 9
+  },
+  "operating_cases": [
+    {"name": "cruise", "speed_m_s": 16.0, "load_factor": 1.0, "drag_weight": 0.7},
+    {"name": "slow-flight", "speed_m_s": 14.0, "load_factor": 1.0, "drag_weight": 0.3}
+  ],
+  "sections": [
+    {"name": "Inboard", "chord_m": 0.2209301878354452, "half_span_bounds_m": [0.101925, 0.3171], "one_side_area_m2": 0.04741392},
+    {"name": "Midspan", "chord_m": 0.19284602760885483, "half_span_bounds_m": [0.3171, 0.532275], "one_side_area_m2": 0.04152587},
+    {"name": "Outboard", "chord_m": 0.16478103932702612, "half_span_bounds_m": [0.532275, 0.74745], "one_side_area_m2": 0.035264415}
+  ],
+  "requirements": {
+    "thickness_pct": [0, 100]
+  },
+  "neuralfoil": {
+    "alpha_deg": [-6.0, 12.0],
+    "alpha_step_deg": 0.5,
+    "min_confidence": 0.9,
+    "shortlist_size": 36,
+    "alternative_shortlist_size": 10,
+    "moment_shortlist_bands": [0.02, 0.05],
+    "workers": 8
+  },
+  "xfoil": {
+    "executable": "../.tools/xfoil/xfoil.exe",
+    "alpha_step_deg": 0.25,
+    "half_window_deg": 0.75,
+    "retry_half_window_deg": 1.75,
+    "workers": 12
+  }
+}
