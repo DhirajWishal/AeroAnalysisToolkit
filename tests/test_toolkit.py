@@ -5,8 +5,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import shapely
+import trimesh
 
 from source import AnalysisOptions, analyze, analyze_request
+from source.geometry import load_mesh
+from source.step_mesh_quality import MESH_LEVELS, compare_projections
 from examples.make_wing import write_wing
 
 
@@ -92,3 +98,48 @@ class ToolkitTests(unittest.TestCase):
         error = json.loads(process.stdout)
         self.assertEqual(error["status"], "error")
         self.assertIn("options.geometry_only", error["error"])
+
+    def test_step_mesh_limits_reject_exact_boundary_in_each_view(self):
+        reference = shapely.box(0, 0, 100, 1)
+        for level, limit in MESH_LEVELS.items():
+            shorter = shapely.box(0, 0, 100 - limit, 1)
+            with self.subTest(level=level):
+                measured = list(compare_projections(
+                    {"top": reference, "side": reference}, {"top": reference, "side": shorter}, limit,
+                ))
+                self.assertEqual([row["passed"] for row in measured], [True, False])
+
+    def test_step_mesh_gate_supplies_selected_mesh_and_blocks_failed_analysis(self):
+        model = self.folder / "Assembly.step"
+        model.touch()
+        thickness = [950, 970, 980, 995, 1000, 1000, None, 1000]
+
+        def tessellate(source, requests, freecad, metadata):
+            for request in requests:
+                path = Path(request["path"])
+                if (height := thickness[int(path.stem)]) is not None:
+                    trimesh.creation.box(extents=(1000, 1000, height)).export(path)
+            return 1000.0
+
+        def downstream(models, config, out, options, project):
+            self.assertAlmostEqual(load_mesh(model, config).extents[2], 0.95)
+            return [], [], {"analysis": 0}
+
+        options = AnalysisOptions(config={"freecad_python": sys.executable}, mesh_level="coarse")
+        with patch("source.step_mesh_quality.tessellate_probes", side_effect=tessellate):
+            with patch("source.api.run_stages", side_effect=downstream) as run:
+                result = analyze(model, self.folder / "accepted", options=options)
+                self.assertEqual(result.stage_failures, {"step-mesh": 0, "analysis": 0})
+                run.assert_called_once()
+                with (result.output_dir / "step-mesh" / "mesh_acceptance.csv").open(newline="", encoding="utf-8") as stream:
+                    rows = [row for row in csv.DictReader(stream) if row["view"] == "side"]
+                self.assertEqual([row["tier"] for row in rows], ["coarse", "medium", "fine"])
+                for row, expected in zip(rows, (5.0, 3.0, 0.5), strict=True):
+                    self.assertAlmostEqual(float(row["difference_pct"]), expected)
+                self.assertLess(float(rows[2]["deflection_mm"]), float(rows[1]["deflection_mm"]))
+            thickness[:] = [980, 1000] * 6
+            with patch("source.api.run_stages") as run:
+                result = analyze(model, self.folder / "rejected", options=options)
+                self.assertEqual(result.stage_failures, {"step-mesh": 1})
+                run.assert_not_called()
+        self.assertIn("No converged reference", result.markdown_report.read_text(encoding="utf-8"))

@@ -59,6 +59,10 @@ def make_parser():
     parser.add_argument("--wing-baseline", action="store_true",
                         help="Also run the earlier lifting-surface workflow for comparison")
     parser.add_argument("--geometry-only", action="store_true", help="Run CAD and STEP tessellation checks only")
+    parser.add_argument("--mesh-level", choices=("coarse", "medium", "fine"),
+                        help="Verify all STEP mesh levels, then use this level for CAD-based analysis")
+    parser.add_argument("--check-meshes-only", action="store_true",
+                        help="Check STEP top/side mesh differences below 10%%, 5%%, and 1%% without running analysis")
     parser.add_argument("--skip-spanwise", action="store_true", help="Skip spanwise load output")
     parser.add_argument("--skip-refinement", action="store_true", help="Skip the second, finer STEP tessellation")
     parser.add_argument("--skip-xfoil", action="store_true", help="Skip XFOIL section polars")

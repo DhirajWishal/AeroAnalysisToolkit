@@ -52,6 +52,12 @@ Set each solver’s `workers` to control its parallelism. The new output directo
 - The default flight conditions are 16 m/s, sea level, and 3 kg reference mass. Use `--speed`, `--altitude`, `--mass`, and `--alpha` to set the test conditions. The sweep needs three or more strictly increasing angles in degrees.
 - Choose a new or empty output directory. An explicit `.pdf` or `.md` path names that report and puts supporting files in a sibling `<stem>-files/` directory. Each run produces both report formats.
 
+For STEP inputs, `--mesh-level coarse|medium|fine` verifies all three tessellations before using the selected mesh for CAD-based analysis. The toolkit scales the first trial to the STEP bounding dimensions and progressively tightens linear and angular deflection. The reference must change by less than 0.1% in both top and side views over two successive valid refinements. The toolkit then selects the first suitably ordered meshes that fall below 10%, 5%, and 1% projected-area difference, respectively, in both views. The selected deflections and measured differences appear in `step-mesh/mesh_acceptance.csv`. If the search cannot qualify all three levels, analysis stops. Use `--check-meshes-only` to run only this search.
+
+```sh
+python analysis.py --model models/Skeleton-1500-Gimbal.step --forward=-y --up=z --check-meshes-only --output results/gimbal-mesh-check
+```
+
 | Workflow | Use it for |
 | --- | --- |
 | `--geometry-only` | Dimensions, projected areas by angle, and mesh diagnostics for STEP or STL. |

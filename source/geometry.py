@@ -37,6 +37,8 @@ def load_mesh(path: Path, settings: dict) -> trimesh.Trimesh:
         with path.open("rb") as source:
             native = trimesh.load_mesh(source, file_type="stl", process=False)
     elif path.suffix.lower() in {".step", ".stp"}:
+        if verified := settings.get("_verified_step_meshes", {}).get(str(path.resolve())):
+            return load_mesh(Path(verified), dict(settings, stl_units="mm"))
         # FreeCAD's tessellator exports coordinates in millimetres.
         scale = 0.001
         if not settings.get("freecad_python"):

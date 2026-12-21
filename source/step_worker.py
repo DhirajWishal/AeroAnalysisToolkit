@@ -19,6 +19,30 @@ def decimate_grids(surface, grids):
         simplified.write(grid["path"])
 
 
+if sys.argv[1] == "--mesh-levels":
+    shape = Part.read(sys.argv[2])
+    solids = shape.Solids
+    if not solids or any(not solid.isValid() or not solid.isClosed() for solid in solids):
+        raise ValueError("Expected valid, closed STEP solids")
+    exterior = solids[0].fuse(solids[1:]).removeSplitter() if len(solids) > 1 else solids[0]
+    if not exterior.isValid() or not exterior.isClosed():
+        raise ValueError("Could not form a closed STEP exterior")
+    bounds = exterior.BoundBox
+    scale_mm = min(bounds.XLength, bounds.YLength, bounds.ZLength)
+    if not math.isfinite(scale_mm) or scale_mm <= 0:
+        raise ValueError("STEP exterior must have positive dimensions in three axes")
+    job = json.load(sys.stdin)
+    for entry in job["meshes"]:
+        surface = MeshPart.meshFromShape(
+            Shape=exterior, LinearDeflection=scale_mm * entry["linear_fraction"],
+            AngularDeflection=entry["angular_deflection_rad"], Relative=False,
+        )
+        if surface.CountFacets and surface.isSolid():
+            surface.write(entry["path"])
+    Path(job["metadata"]).write_text(json.dumps({"scale_mm": scale_mm}), encoding="utf-8")
+    raise SystemExit(0)
+
+
 if sys.argv[1] == "--decimate":
     source, job_file = sys.argv[2:]
     job = json.loads(Path(job_file).read_text(encoding="utf-8"))

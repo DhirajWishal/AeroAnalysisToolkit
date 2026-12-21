@@ -56,6 +56,8 @@ class AnalysisOptions:
     vsp_project: str | Path | None = None
     vsp_thick_set: int = 0
     vsp_thin_set: int = -1
+    mesh_level: str | None = None
+    check_meshes_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,19 @@ def analyze(
     candidates = [models] if isinstance(models, (str, os.PathLike)) else models
     paths = choose_models(base / model for model in candidates)
     config = load_config(args, paths, base=base)
+    config.pop("_verified_step_meshes", None)
+    mesh_level = "fine" if args.check_meshes_only and args.mesh_level is None else args.mesh_level
+    if mesh_level is not None:
+        from source.step_mesh_quality import MESH_LEVELS
+
+        if not isinstance(mesh_level, str) or mesh_level not in MESH_LEVELS:
+            raise ValueError("mesh_level must be coarse, medium, or fine")
+        if any(path.suffix.lower() not in (".step", ".stp") for path in paths):
+            raise ValueError("STEP mesh tolerance checks require STEP models")
+        if not config["freecad_python"]:
+            raise ValueError("Configure freecad_python or AERO_FREECAD_PYTHON to check STEP mesh tolerances")
+        if (args.vspaero or project) and not args.check_meshes_only:
+            raise ValueError("The selected STEP mesh applies to CAD-based analysis without a native VSPAERO mesh")
     if project and args.analysis_scope == "full-airframe" and len(paths) != 1:
         raise ValueError("Use one CAD reference model per native full-airframe --vsp-project")
     if args.vspaero:
@@ -135,13 +150,27 @@ def analyze(
         skip_xfoil=args.skip_xfoil, skip_vsp=args.skip_vsp, skip_spanwise=args.skip_spanwise,
         skip_refinement=args.skip_refinement, no_library=args.no_library, jobs=args.jobs,
     )
+    if mesh_level is not None:
+        resolved.update(mesh_level=mesh_level, check_meshes_only=args.check_meshes_only)
     settings = json.dumps(resolved, indent=2, allow_nan=False) + "\n"
     out, report, pdf = output_paths(base / output)
     # Claim the output directory even when two callers choose the same empty path.
     with (out / "settings_used.json").open("x", encoding="utf-8") as file:
         file.write(settings)
 
-    sections, refinement, stage_failures = run_stages(named, config, out, args, project)
+    sections, refinement, stage_failures = [], [], {}
+    if mesh_level is not None:
+        from source.step_mesh_quality import run_mesh_quality
+
+        folder = out / "step-mesh"
+        verified, failures = run_mesh_quality(named, config, folder, mesh_level)
+        sections.append(folder / "REPORT.md")
+        stage_failures["step-mesh"] = failures
+        config["_verified_step_meshes"] = verified
+    if not args.check_meshes_only and not any(stage_failures.values()):
+        reports, refinement, failures = run_stages(named, config, out, args, project)
+        sections.extend(reports)
+        stage_failures.update(failures)
     write_report(report, out, config, named, refinement, sections, sum(stage_failures.values()))
     render_pdf(report, pdf)
     result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
@@ -233,7 +262,7 @@ def run_stages(models, config, out, args, project):
         sections.append(out / "spanwise" / "REPORT.md")
     refinement = []
     step_models = {path: name for path, name in models.items() if path.suffix.lower() in {".step", ".stp"}}
-    if step_models and not args.skip_refinement:
+    if step_models and not (args.skip_refinement or args.mesh_level is not None):
         fine_config = dict(config, step_deflection_mm=config["step_deflection_mm"] / 2,
                            step_angular_deflection_rad=config["step_angular_deflection_rad"] * 2 / 3)
         fine = run_screening(
