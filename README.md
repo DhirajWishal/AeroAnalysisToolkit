@@ -52,6 +52,8 @@ Set each solver’s `workers` to control its parallelism. The new output directo
 - The default flight conditions are 16 m/s, sea level, and 3 kg reference mass. Use `--speed`, `--altitude`, `--mass`, and `--alpha` to set the test conditions. The sweep needs three or more strictly increasing angles in degrees.
 - Choose a new or empty output directory. An explicit `.pdf` or `.md` path names that report and puts supporting files in a sibling `<stem>-files/` directory. Each run produces both report formats.
 
+Reports open with `<model name> Analysis` and a two-column field-and-value summary. Batch reports use `Batch Analysis` and include the same fields for each model. For aerodynamic runs the table shows the result at the reference lift when available. Geometry-only runs summarize dimensions or STEP mesh acceptance. The tools table describes how each analysis tool was used. AVL reports include the angle sweep, lattice check, drag breakdown, and available geometry charts.
+
 For STEP inputs, `--mesh-level coarse|medium|fine` verifies all three tessellations before using the selected mesh for CAD-based analysis. The toolkit scales the first trial to the STEP bounding dimensions and progressively tightens linear and angular deflection. The reference must change by less than 0.1% in both top and side views over two successive valid refinements. The toolkit then selects the first suitably ordered meshes that fall below 10%, 5%, and 1% projected-area difference, respectively, in both views. The selected deflections and measured differences appear in `step-mesh/mesh_acceptance.csv`. If the search cannot qualify all three levels, analysis stops. Use `--check-meshes-only` to run only this search.
 
 ```sh
@@ -136,4 +138,4 @@ STL screening, the built-in lattice, and the Python lifting-surface solvers use 
 | `avl_executable` | MIT AVL executable for CAD-derived AVL analysis. |
 | `xfoil` and `airfoil_folder` | Optional XFOIL executable and directory of `.dat` airfoils for section-polar comparisons. |
 
-See the [TALON example](examples/README.md) for model-specific solver settings and commands. Regenerate a PDF from an existing report with `python -m source.pdf_report results/wing/REPORT.md`.
+See the [TALON example](examples/README.md) for model-specific solver settings and commands. To rebuild both report formats from saved AVL tables and plots, run `python analysis.py --report-from results/my-avl-run` (or `aero-analysis --report-from results/my-avl-run`). This replaces `REPORT.md` and `REPORT.pdf` in that directory without rerunning the solver. To render an existing Markdown report as a new PDF, use `python -m source.pdf_report results/wing/REPORT.md`.

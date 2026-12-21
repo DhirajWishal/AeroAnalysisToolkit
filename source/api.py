@@ -171,7 +171,7 @@ def analyze(
         reports, refinement, failures = run_stages(named, config, out, args, project)
         sections.extend(reports)
         stage_failures.update(failures)
-    write_report(report, out, config, named, refinement, sections, sum(stage_failures.values()))
+    write_report(report, out, resolved, named, refinement, sections, sum(stage_failures.values()))
     render_pdf(report, pdf)
     result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
     result.manifest.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
@@ -227,10 +227,16 @@ def run_stages(models, config, out, args, project):
 
     if config["airframe_solver"] == "avl":
         from source.avl_airframe import run_avl_airframe
+        from source.avl_report import avl_details
+        from source.screening import model_tag
 
         folder = out / "avl"
         failures = run_avl_airframe(models, config, folder, args)
-        return [folder / "REPORT.md"], [], {"avl": failures}
+        report = folder / "REPORT.md"
+        cases = {name: folder / model_tag(i, model) for i, (model, name) in enumerate(models.items(), 1)}
+        details = avl_details(cases, report, config, failures, level=1)
+        report.write_text(details, encoding="utf-8")
+        return [report], [], {"avl": len(failures)}
 
     from source.run_report import refinement_summary
     from source.screening import run_screening

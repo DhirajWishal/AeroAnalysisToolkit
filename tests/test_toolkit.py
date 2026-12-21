@@ -33,7 +33,11 @@ class ToolkitTests(unittest.TestCase):
         self.assertEqual(result.pdf_report, output.resolve())
         self.assertEqual(output.read_bytes()[:5], b"%PDF-")
         self.assertEqual(json.loads(result.manifest.read_text(encoding="utf-8")), result.to_dict())
-        self.assertIn("planform_fit.png", result.markdown_report.read_text(encoding="utf-8"))
+        report = result.markdown_report.read_text(encoding="utf-8")
+        self.assertTrue(report.startswith(f"# {self.model.stem} Analysis\n\n| Field | Value |"))
+        self.assertIn("| Result | Vortex-ring lattice |", report.split("\n\n")[1])
+        self.assertIn("| AeroAnalysisToolkit | Ran the vortex-ring lattice", report)
+        self.assertIn("planform_fit.png", report)
         with (result.output_dir / "full-airframe" / "totals.csv").open(newline="", encoding="utf-8") as file:
             rows = list(csv.DictReader(file))
         self.assertEqual([float(row["alpha_deg"]) for row in rows], [-4, 0, 4])
@@ -56,6 +60,59 @@ class ToolkitTests(unittest.TestCase):
         with (output / "screening" / "geometry.csv").open(newline="", encoding="utf-8") as file:
             rows = list(csv.DictReader(file))
         self.assertEqual([row["model"] for row in rows], [self.model.name])
+        report = (output / "REPORT.md").read_text(encoding="utf-8")
+        self.assertTrue(report.startswith("# Batch Analysis\n\n| Field | Value |"))
+        summary = report.split("\n\n")[1]
+        self.assertIn(f"| Model | {self.model.name} |", summary)
+        self.assertIn("| Model | Broken.stl |\n| Result | Unavailable |", summary)
+
+    def test_avl_analysis_and_saved_run_share_the_table_first_report(self):
+        def solve(model, folder, config, args):
+            folder.mkdir()
+            (folder / "references.json").write_text(json.dumps({"span_m": 1.5, "area_m2": 0.3}), encoding="utf-8")
+            (folder / "cruise_sensitivity.csv").write_text(
+                "grid,case,alpha_deg,CL,Cm,lift_N,drag_est_N,LD_est\n"
+                "fine,cruise,2,0.45,-0.04,29.42,1.5,19.61\n",
+                encoding="utf-8",
+            )
+            (folder / "polar.csv").write_text(
+                "case,alpha_deg,CL,Cm,lift_N,CD_induced,drag_est_N,LD_est\n"
+                "alpha-00,0,0.2,-0.03,10,0.01,1.1,9.09\n"
+                "alpha-01,8,0.8,-0.06,40,0.04,,\n",
+                encoding="utf-8",
+            )
+            (folder / "fine").mkdir()
+            (folder / "fine" / "solver.log").write_text("Athena Vortex Lattice Program Version 3.52\n", encoding="ascii")
+            (folder / "section_calibration.csv").write_text("solver\nXFOIL\nNeuralFoil\n", encoding="utf-8")
+
+        out = self.folder / "avl run"
+        options = AnalysisOptions(airframe_solver="avl", config={"avl_cad_fits": {self.model.stem: {}}})
+        with patch("source.avl_airframe.analyze", side_effect=solve) as solver:
+            result = analyze(self.model, out, options=options)
+        solver.assert_called_once()
+        self.assertEqual(result.failure_count, 0)
+        csv_path = next(out.glob("avl/*/polar.csv"))
+        original = csv_path.read_bytes()
+
+        for replay in (False, True):
+            if replay:
+                result.markdown_report.write_text("Stale report", encoding="utf-8")
+                process = subprocess.run([sys.executable, "-m", "source", "--report-from", str(out)],
+                                         capture_output=True, text=True, check=False)
+                self.assertEqual(process.returncode, 0, process.stderr)
+            report = result.markdown_report.read_text(encoding="utf-8")
+            self.assertTrue(report.startswith(f"# {self.model.stem} Analysis\n\n| Field | Value |"))
+            summary = report.split("\n\n")[1]
+            self.assertIn(f"| Model | {self.model.name} |\n| Result | AVL fine · untrimmed |", summary)
+            self.assertIn("| Lift (N) | 29.42 |\n| Est. drag (N) | 1.500 |\n| L/D | 19.61 |", summary)
+            tools = report.split("## Analysis tools\n\n")[1].split("\n\n")[0]
+            self.assertIn("| MIT AVL 3.52 | Solved the angle sweep", tools)
+            self.assertIn("| XFOIL | Computed viscous section polars", tools)
+            self.assertIn("| NeuralFoil | Computed section polars", tools)
+            self.assertNotIn("| FreeCAD |", tools)
+            self.assertIn("| 8 | 0.80000 | -0.06000 | 40.00 | 0.040000 | — | — |", report)
+            self.assertEqual(csv_path.read_bytes(), original)
+            self.assertEqual(result.pdf_report.read_bytes()[:5], b"%PDF-")
 
     def test_python_request_accepts_inline_config_and_relative_paths(self):
         config = {"stl_units": "m", "speed_m_s": 19, "wing_fit": {"minimum_chord_m": 0.1},

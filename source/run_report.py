@@ -1,9 +1,12 @@
 """Assemble solver reports and reserve their output paths."""
 
+import csv
+import json
+import math
 import os
 from pathlib import Path
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 
 def output_paths(requested):
@@ -26,6 +29,181 @@ def report_link(path, parent):
     return quote(Path(os.path.relpath(path, parent)).as_posix(), safe="/")
 
 
+def read_table(path):
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def read_metadata(path):
+    return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+
+
+def metric(value, spec):
+    if value in (None, ""):
+        return "—"
+    value = float(value)
+    return format(value, spec) if math.isfinite(value) else "—"
+
+
+def markdown_table(headers, rows, text_columns=1):
+    def line(cells):
+        return "| " + " | ".join(str(cell).replace("|", r"\|") for cell in cells) + " |"
+
+    return [line(headers), line(["---"] * text_columns + ["---:"] * (len(headers) - text_columns)),
+            *(line(row) for row in rows)]
+
+
+def summary_header(rows, config, path, metadata, *, aerodynamic):
+    if aerodynamic:
+        columns = (("area_m2", "Area (m²)", ".4f"), ("alpha_deg", "AoA (°)", ".3f"),
+                   ("lift_N", "Lift (N)", ".2f"), ("drag_est_N", "Est. drag (N)", ".3f"),
+                   ("LD_est", "L/D", ".2f"), ("Cm", "Cm", "+.4f"))
+    else:
+        columns = (("span_m", "Span (m)", ".3f"), ("area_m2", "Top area (m²)", ".4f"))
+        if any("top_difference_pct" in row for row in rows):
+            columns += (("top_difference_pct", "Top mesh Δ (%)", ".4g"),
+                        ("side_difference_pct", "Side mesh Δ (%)", ".4g"))
+    title = re.sub(r"\.(?:step|stp|stl)$", "", rows[0]["model"], flags=re.IGNORECASE) if len(rows) == 1 else "Batch"
+    summary = []
+    for row in rows:
+        summary.extend((("Model", row["model"]), ("Result", row["basis"])))
+        summary.extend((label, metric(row.get(key), spec)) for key, label, spec in columns)
+    lines = [f"# {title} Analysis", "", *markdown_table(("Field", "Value"), summary, text_columns=2)]
+    fields = (("speed_m_s", "m/s"), ("altitude_m", "m altitude"), ("mass_kg", "kg reference mass"))
+    conditions = " · ".join(f"{config[key]:g} {units}" for key, units in fields if key in config)
+    if metadata.is_file():
+        conditions += (" · " if conditions else "") + f"[Run inputs]({report_link(metadata, path.parent)})"
+    if conditions:
+        lines += ["", conditions]
+    return lines
+
+
+def tools_section(tools):
+    tools = list(tools)
+    if not tools:
+        return []
+    return ["", "## Analysis tools", "", *markdown_table(("Tool", "How it was used"), tools, text_columns=2)]
+
+
+def analysis_tools(out, config, models):
+    from .screening import model_tag
+
+    geometry = read_table(out / "screening" / "geometry.csv")
+    meshes = read_table(out / "step-mesh" / "mesh_acceptance.csv")
+    cases = {name: out / "avl" / model_tag(i, model) for i, (model, name) in enumerate(models.items(), 1)}
+    step_names = {name for model, name in models.items() if model.suffix.lower() in (".step", ".stp")}
+    panel_mesh = any((out / "vspaero" / model_tag(i, model) / "references.json").is_file()
+                     for i, model in enumerate(models, 1))
+    if meshes or panel_mesh or any(row["model"] in step_names for row in geometry):
+        yield "FreeCAD", "Tessellated STEP geometry into surface meshes."
+        step_names = set()
+    if (out / "avl").is_dir():
+        from .avl_report import avl_tools
+
+        yield from avl_tools(cases, step_names)
+        return
+
+    full_airframe = (out / "full-airframe" / "totals.csv").is_file()
+    if full_airframe and config.get("airframe_solver") == "vlm":
+        yield "AeroAnalysisToolkit", "Ran the vortex-ring lattice for lift, pitching moment, and induced drag."
+    elif geometry:
+        yield "AeroAnalysisToolkit", "Measured model dimensions and calculated projected areas."
+    elif meshes:
+        yield "AeroAnalysisToolkit", "Compared mesh silhouettes against a refined STEP reference."
+    screening_solvers = {row["solver"] for row in read_table(out / "screening" / "wing_polars.csv")}
+    if (full_airframe and config.get("airframe_solver") == "panel"
+            or any((out / "vspaero" / file).is_file() for file in ("totals.csv", "sensitivity.csv"))
+            or (out / "screening" / "native_vspaero.csv").is_file() or "VSPAERO" in screening_solvers):
+        yield "OpenVSP / VSPAERO", "Solved aerodynamic cases on the configured lifting surfaces or native panel mesh."
+    if (out / "spanwise" / "totals.csv").is_file():
+        yield "AeroSandbox", "Provided the vortex-lattice solution for spanwise loads."
+    elif screening_solvers & {"AeroBuildup", "AeroSandbox VLM"}:
+        yield "AeroSandbox", "Estimated forces and moments on the fitted wing."
+    polar_solvers = {row["solver"] for row in read_table(out / "screening" / "airfoil_polars.csv")}
+    for solver in ("XFOIL", "NeuralFoil"):
+        if solver in polar_solvers:
+            yield solver, "Computed two-dimensional airfoil polars for section screening."
+
+
+def panel_lift_match(cases, config):
+    target = config["mass_kg"] * 9.80665
+    steps = {alpha: i for i, alpha in enumerate(config["alpha_deg"])}
+    for low, high in zip(cases, cases[1:]):
+        a, b = (float(row["alpha_deg"]) for row in (low, high))
+        left, right = (float(row["lift_N"]) for row in (low, high))
+        if steps[b] != steps[a] + 1 or not left <= target <= right or left == right:
+            continue
+        fraction = (target - left) / (right - left)
+        match = {key: float(low[key]) + fraction * (float(high[key]) - float(low[key]))
+                 for key in ("alpha_deg", "Cm", "drag_est_N") if low.get(key) and high.get(key)}
+        drag = match.get("drag_est_N")
+        return dict(match, lift_N=target, LD_est=target / drag if drag and drag > 0 else None)
+    return {}
+
+
+def summarize_models(out, config, models):
+    from .screening import model_tag
+
+    files = {key: read_table(out / filename) for key, filename in {
+        "geometry": "screening/geometry.csv", "mesh": "step-mesh/mesh_acceptance.csv",
+        "full": "full-airframe/totals.csv", "panel": "vspaero/totals.csv",
+        "span": "spanwise/level_lift.csv", "wing": "screening/lift_targets.csv",
+    }.items()}
+    target = config["mass_kg"] * 9.80665
+    for index, (model, name) in enumerate(models.items(), 1):
+        rows = {key: [row for row in records if row["model"] == name] for key, records in files.items()}
+        tag = model_tag(index, model)
+        if (out / "avl").is_dir():
+            from .avl_report import avl_summary
+
+            yield avl_summary(name, out / "avl" / tag, config)
+            continue
+
+        geometry = next(iter(rows["geometry"]), {})
+        base = dict(model=name, basis="CAD geometry" if geometry else "Unavailable",
+                    area_m2=geometry.get("planform_silhouette_m2"), span_m=geometry.get("span_m"))
+        if rows["full"]:
+            from .aerodynamics import required_lift
+
+            data = rows["full"]
+            area = data[0]["ref_area_m2"]
+            sweep = [{key: float(row[key]) for key in ("alpha_deg", "CL", "CD", "Cm")} for row in data]
+            matched = required_lift(sweep, {"area_m2": float(area)}, config) if len(sweep) > 1 else {}
+            basis = "VSPAERO" if config.get("airframe_solver") == "panel" else "Vortex-ring lattice"
+            base.update(area_m2=area, span_m=data[0]["ref_span_m"], basis=basis)
+            base.update(lift_match_summary(matched, target))
+        elif (out / "vspaero").is_dir():
+            refs = read_metadata(out / "vspaero" / tag / "references.json")
+            if refs:
+                cases = [row for row in rows["panel"] if row.get("accepted", "True").lower() == "true"]
+                basis = "Geometry only" if config.get("geometry_only") else "VSPAERO"
+                base.update(area_m2=refs.get("area_m2"), span_m=refs.get("span_m"), basis=basis)
+                base.update(panel_lift_match(cases, config))
+        elif match := next((row for row in rows["span"] if row["solver"] == "Lifting line"), None):
+            base.update(basis="Lifting line", alpha_deg=match.get("alpha_deg"), lift_N=match.get("lift_N"),
+                        drag_est_N=match.get("drag_N"), LD_est=match.get("L_over_D"), Cm=match.get("Cm"))
+        elif match := next((row for row in rows["wing"] if float(row["tip_twist_delta_deg"]) == 0), None):
+            base.update(basis="AeroBuildup", area_m2=match["wing_area_m2"], span_m=match["wing_span_m"])
+            base.update(lift_match_summary(match, target))
+        elif rows["mesh"] and not geometry:
+            base["basis"] = "STEP mesh accepted"
+        for row in rows["mesh"]:
+            if row["tier"] == config.get("mesh_level"):
+                base[f"{row['view']}_difference_pct"] = row["difference_pct"]
+                if row["view"] == "top" and not geometry:
+                    base["area_m2"] = row.get("reference_area_m2")
+        yield base
+
+
+def lift_match_summary(match, target):
+    angle = match.get("alpha_to_match_lift_deg")
+    return dict(alpha_deg=angle, lift_N=target if angle not in (None, "") else None,
+                drag_est_N=match.get("wing_drag_at_required_lift_N"), LD_est=match.get("wing_L_over_D_at_required_lift"),
+                Cm=match.get("Cm_at_required_lift"))
+
+
 def embed_report(path, destination):
     """Add one heading level and rebase the report's local Markdown links."""
     text = path.read_text(encoding="utf-8")
@@ -34,7 +212,7 @@ def embed_report(path, destination):
         target = match[1]
         if target.startswith(("http://", "https://", "#")):
             return match[0]
-        return f"]({report_link(path.parent / target, destination.parent)})"
+        return f"]({report_link(path.parent / unquote(target), destination.parent)})"
 
     rebased = re.sub(r"\]\(([^)]+)\)", link, text)
     return re.sub(r"^(#+) ", r"#\1 ", rebased, flags=re.MULTILINE).strip()
@@ -72,18 +250,10 @@ def refinement_summary(coarse, fine, out):
 
 
 def write_report(path, out, config, models, refinement, sections, failure_count):
-    units = ("STEP geometry is read in its declared CAD units."
-             if all(model.suffix.lower() in (".step", ".stp") for model in models)
-             else f"STL input units are {config['stl_units']}.")
-    lines = [
-        "# Aerodynamic analysis report", "",
-        f"Speed **{config['speed_m_s']:g} m/s**, altitude **{config['altitude_m']:g} m**, "
-        f"reference mass **{config['mass_kg']:g} kg**.",
-        f"CAD nose points along {config['forward_axis']} and CAD up along {config['up_axis']}. {units}", "",
-        "Models evaluated in this run", "",
-        *[f"- {name}" for name in models.values()], "",
-        f"[Resolved settings]({report_link(out / 'settings_used.json', path.parent)})",
-    ]
+    rows = list(summarize_models(out, config, models))
+    geometry_only = config.get("geometry_only") or config.get("check_meshes_only")
+    lines = summary_header(rows, config, path, out / "settings_used.json", aerodynamic=not geometry_only)
+    lines.extend(tools_section(analysis_tools(out, config, models)))
     if failure_count:
         lines.extend(["", "Some analyses were incomplete. Available results and failure details appear below."])
     if refinement:

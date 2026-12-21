@@ -19,6 +19,8 @@ def make_parser():
     inputs.add_argument("--model", action="append", type=Path,
                         help="STEP/STL file or directory. Repeat for multiple inputs.")
     inputs.add_argument("--request", metavar="FILE", help="Read a complete JSON request from FILE or - for stdin")
+    inputs.add_argument("--report-from", type=Path, metavar="DIRECTORY",
+                        help="Regenerate Markdown and PDF from a saved AVL run directory")
     parser.add_argument("--config", type=Path, help="JSON overrides for the toolkit defaults")
     parser.add_argument("--output", "--out", type=Path,
                         help="Empty or new output directory, or a new .pdf or .md report path")
@@ -79,8 +81,18 @@ def main(argv=None, *, default_config=None):
     parser = make_parser()
     args = vars(parser.parse_args(argv))
     models, output, request_path = (args.pop(key, None) for key in ("model", "output", "request"))
+    saved_run = args.pop("report_from", None)
     json_output = args.pop("json", False) or request_path is not None
     try:
+        if saved_run is not None:
+            from .avl_report import regenerate_avl_report
+
+            if args or output is not None:
+                raise ValueError("--report-from uses the saved flight conditions and writes to the saved run directory")
+            pdf = regenerate_avl_report(saved_run)
+            print(json.dumps({"reports": {"markdown": str(pdf.with_suffix('.md')), "pdf": str(pdf)}})
+                  if json_output else pdf, flush=True)
+            return 0
         if request_path is None:
             if output is None:
                 parser.error("the following arguments are required with --model: --output")

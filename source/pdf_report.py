@@ -156,6 +156,10 @@ class ReportLayout:
         else:
             stretch = [max(5, value - minimum) for value, minimum in zip(preferred, minimums)]
             columns = [minimum + extra * weight / sum(stretch) for minimum, weight in zip(minimums, stretch)]
+        summary = cells[0] == ["Field", "Value"]
+        if summary:
+            columns = [WIDTH * 0.30, WIDTH * 0.70]
+        vertical_padding = 4 if summary else 6
         rows = [[Paragraph(self.inline(cell), self.styles[
             "header" if index == 0 else "numeric" if cell.attrs.get("style") == "text-align:right" else "cell"
         ]) for cell in row.children] for index, row in enumerate(rows)]
@@ -167,8 +171,8 @@ class ReportLayout:
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), 5),
             ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), vertical_padding),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), vertical_padding),
         ]))
         return [table, Spacer(1, 9)]
 
@@ -283,14 +287,24 @@ class ReportLayout:
             figures = self.figure_blocks(list(self.figures.items())[first_figure:])
             parts = []
             if section.title:
-                style = "title" if section.level == "h1" else "section"
-                parts.append(Paragraph(escape(section.title.translate(DASHES)), self.styles[style]))
+                title = section.title.translate(DASHES)
+                style = self.styles["title" if section.level == "h1" else "section"]
+                if section.level == "h1":
+                    width = pdfmetrics.stringWidth(title, style.fontName, style.fontSize)
+                    if width > WIDTH:
+                        size = max(17, style.fontSize * WIDTH / width)
+                        style = ParagraphStyle("FitTitle", parent=style, fontSize=size, leading=1.2 * size)
+                parts.append(Paragraph(escape(title), style))
+            table_first = section.level == "h1" and section.nodes and section.nodes[0].type == "table"
+            if table_first:
+                parts.extend(data)
             parts.extend(notes)
             parts.extend(figures)
             if figures and (tables or any(target.suffix.lower() == ".csv"
                                           for node in sources for target in local_targets(node))):
                 parts.append(Paragraph("Data", self.styles["subsection"]))
-            parts.extend(data)
+            if not table_first:
+                parts.extend(data)
             if parts:
                 # Keep compact chart-and-data sections together, while allowing larger sections to split.
                 story.append(KeepTogether(parts))
@@ -301,11 +315,13 @@ def render_pdf(source: Path, output: Path):
     layout = ReportLayout(source.resolve(), output.resolve())
     markdown = MarkdownIt("commonmark").enable("table")
     tree = SyntaxTreeNode(markdown.parse(source.read_text(encoding="utf-8")))
-    story = layout.story(organize_sections(tree.children), markdown)
+    sections = organize_sections(tree.children)
+    story = layout.story(sections, markdown)
+    title = next((section.title for section in sections if section.level == "h1"), "Aerodynamic analysis report")
     with BytesIO() as buffer:
         doc = SimpleDocTemplate(
             buffer, pagesize=A4, leftMargin=MARGIN, rightMargin=MARGIN, topMargin=50, bottomMargin=46,
-            title="Aerodynamic analysis report",
+            title=title,
         )
         doc.build(story, onFirstPage=page_marks, onLaterPages=page_marks)
         with output.open("xb") as destination:

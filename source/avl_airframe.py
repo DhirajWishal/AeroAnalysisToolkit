@@ -433,110 +433,14 @@ def plot_results(folder, sweep, target):
     plt.close(fig)
 
 
-def describe(folder, name, config, refs, target, grids, comparison):
-    prefix = folder.name
-    x, y, z = refs["moment_xyz_m"]
-    lines = [f"## {name}", ""]
-    if grids:
-        best = next(row for row in grids[list(grids)[-1]] if row["case"] == "cruise")
-        drag_summary = (f" Estimated drag is **{best['drag_est_N']:.2f} N** and **L/D is {best['LD_est']:.1f}**."
-                        if best["drag_est_N"] is not None else "")
-        lines += [f"The finest lattice reaches the required lift with neutral controls at "
-                  f"**{best['alpha_deg']:.2f}°**.{drag_summary}", ""]
-    lines += [
-             f"The reference area is **{refs['area_m2']:.5f} m²**, the span is **{refs['span_m']:.3f} m**, "
-             f"and the reference chord is **{refs['mac_m']:.4f} m**. The moment reference is "
-             f"({x:.4f}, {y:.4f}, {z:.4f}) m in nose-relative body axes. Level-flight lift at the "
-             f"reference mass is **{config['mass_kg'] * 9.80665:.2f} N** with **CL = {target:.4f}**.", "",
-             "### CAD fit", "",
-             "The wing uses a buried centerline extension and mirrored exposed CAD sections. The fuselage is an "
-             "equivalent-area slender body. The V-tail and tip endplates use separate surfaces. The endplate camber "
-             "surfaces are flat plates. Small nacelle and other protrusion forces are approximated in the wetted-area buildup.", "",
-             f"The fitted top silhouette has a **{refs['fit_difference_pct']:.1f}%** symmetric-difference area relative to "
-             f"the CAD silhouette. Left and right exposed wing cuts differ in chord by up to "
-             f"**{refs['wing_chord_mismatch_mm']:.3f} mm** and in twist by **{refs['wing_twist_mismatch_deg']:.2f}°**. "
-             f"The fitted V-tail cant is **{refs['tail_cant_deg']:.2f}°**.", "",
-             f"[CAD and aerodynamic planform overlay]({prefix}/planform_fit.png)", "",
-             f"[CAD section measurements]({prefix}/fitted_sections.csv) · "
-             f"[Reference quantities]({prefix}/references.json)"]
-    if not grids:
-        return lines + ["", f"[AVL geometry]({prefix}/airframe-medium.avl)"]
-    finest = list(grids)[-1]
-    cruise = [next(row for row in rows if row["case"] == "cruise") for rows in grids.values()]
-    lines += ["", "### Cruise at required lift", "",
-              "| Lattice | Angle (deg) | Cm | Induced CD | Profile CD | Drag estimate (N) | Estimated L/D |",
-              "|---|---:|---:|---:|---:|---:|---:|"]
-    def metric(value, format_spec):
-        return f"{value:{format_spec}}" if value is not None else "—"
-
-    for grid, row in zip(grids, cruise):
-        lines.append(f"| {grid} | {row['alpha_deg']:.3f} | {row['Cm']:+.4f} | {row['CD_induced']:.5f} | "
-                     f"{metric(row['CD_profile'], '.5f')} | {metric(row['drag_est_N'], '.3f')} | "
-                     f"{metric(row['LD_est'], '.2f')} |")
-    if len(cruise) > 1:
-        medium, fine = cruise[-2:]
-        lines += ["", f"Medium-to-fine changes at equal lift are "
-                  f"**{abs(fine['alpha_deg'] - medium['alpha_deg']):.3f}°** in incidence, "
-                  f"**{abs(fine['Cm'] - medium['Cm']):.4f}** in Cm and "
-                  f"**{abs(fine['CD_induced'] - medium['CD_induced']):.5f}** in induced CD."]
-    if config["avl_elevator_hinge"] is not None:
-        trimmed = next(row for row in grids[finest] if row["case"] == "trim")
-        lines += ["", f"With the specified CG and a full exposed V-tail hinge at x/c = {config['avl_elevator_hinge']:.3f}, "
-                  f"the linear trim solution is **{trimmed['alpha_deg']:.2f}°** incidence and "
-                  f"**{trimmed['elevator_deg']:+.2f}°** elevator. Trim drag requires profile data for the deflected tail."]
-    elif config["avl_cg_m"] is None:
-        lines += ["", "The moment reference is provisional. A measured CG and control hinge geometry are required "
-                  "to calculate a trim deflection."]
-    else:
-        lines += ["", "Cm is evaluated at the supplied CG with the controls neutral."]
-    counts = refs["section_solver_counts"]
-    lines += ["", f"XFOIL calibrated **{counts['XFOIL']}** exposed sections and NeuralFoil calibrated "
-              f"**{counts['NeuralFoil']}**. Each calibration uses the section Reynolds number, flight Mach number, "
-              "and the lift slope, zero-lift angle, and pitching moment near zero lift."]
-    xfoil_fraction = cruise[-1]["xfoil_profile_area_fraction"]
-    if xfoil_fraction is not None:
-        lines += ["", f"XFOIL supplies **{xfoil_fraction:.0%}** of the area-weighted section drag lookups on the finest "
-                  "cruise lattice."]
-        confidence = cruise[-1]["min_profile_confidence"]
-        if confidence is not None:
-            lines[-1] += f" The minimum NeuralFoil confidence among the remaining lookups is **{confidence:.2f}**."
-    lines += ["", "Profile drag is interpolated at AVL’s strip lift coefficients and added to the induced drag and "
-              "wetted-area estimates. The drag estimate is omitted when neither attached-flow polar covers a strip."]
-    if comparison:
-        lines += ["", "### Sectional drag cross-check", "",
-                  "Each comparison uses the local lift coefficient from the finest AVL cruise case and the Reynolds number "
-              "at the middle fitted station of the corresponding surface.", "",
-                  "| Section | Reynolds number | Local CL | NeuralFoil CD | XFOIL CD |",
-                  "|---|---:|---:|---:|---:|"]
-        lines.extend(f"| {row['surface']} | {row['reynolds']:,.0f} | {row['CL']:+.3f} | "
-                     f"{row['NeuralFoil_CD']:.5f} | {row['XFOIL_CD']:.5f} |" for row in comparison)
-        lines += ["", f"[Sectional cross-check data]({prefix}/xfoil_comparison.csv)"]
-    lines += ["", "### Angle sweep", "",
-              f"[Angle sweep]({prefix}/polar.png)", "",
-              f"[Sweep data]({prefix}/polar.csv) · [Cruise mesh sensitivity]({prefix}/cruise_sensitivity.csv) · "
-              f"[Section polars]({prefix}/section_polars.csv) · [Section calibration]({prefix}/section_calibration.csv) · "
-              f"[Drag assumptions]({prefix}/drag_assumptions.json) · "
-              f"[AVL geometry]({prefix}/airframe-{finest}.avl) · [AVL solver log]({prefix}/{finest}/solver.log)"]
-    return lines
-
 
 def run_avl_airframe(models, config, out, args):
     out.mkdir()
-    lines = ["# CAD-derived AVL analysis", "",
-             "MIT AVL 3.52 solves the coupled lifting-surface and slender-body model with section lift-slope, "
-             "incidence, and camber adjustments derived from the section polars. "
-             "Trefftz-plane induced drag is combined with section profile drag and a smooth-surface drag buildup. "
-             "The estimates cover steady attached flow. Separation, junction pressure drag, propeller effects "
-             "and flight-test validation are outside the analysis. [MIT AVL](https://web.mit.edu/drela/Public/web/avl/)", ""]
     failures = []
     for i, (model, name) in enumerate(models.items(), 1):
         folder = out / model_tag(i, model)
         try:
-            result = analyze(model, folder, config, args)
-            lines.extend(describe(folder, name, config, *result) + [""])
+            analyze(model, folder, config, args)
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
             failures.append(f"{name} AVL analysis failed ({error}).")
-    if failures:
-        lines.extend(["## Incomplete stages", "", *[f"- {message}" for message in failures], ""])
-    (out / "REPORT.md").write_text("\n".join(lines), encoding="utf-8")
-    return len(failures)
+    return failures
