@@ -17,6 +17,7 @@ from .config import vspaero_executable
 from .geometry import load_mesh, outline
 from .screening import model_tag, plt, write_csv
 from .vortex_ring import RingLattice
+from .viewer_geometry import save_panels, save_sections
 
 DEFAULT_BANDS = 126
 DEFAULT_LATTICE_SPAN = 3
@@ -60,6 +61,8 @@ def prepare_geometry(path, config, folder, project, sets):
                                      y_m=station.xyz_le[1], z_le_m=station.xyz_le[2],
                                      chord_m=station.chord, twist_deg=station.twist))
         write_csv(folder / "fitted_sections.csv", sections)
+        save_sections(folder, surfaces)
+    mesh.export(folder / "cad-body.stl")
     # Keep a fixed, whole-CAD reference for comparisons, including any supplied VSP model.
     planform = projected_planform(mesh)
     span = float(mesh.extents[1])
@@ -372,12 +375,15 @@ def full_report(out, config, groups, failures, method):
     (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def solve_lattice(name, surfaces, config, refs, pressure):
+def solve_lattice(name, surfaces, config, refs, pressure, folder=None):
     spanwise = config.get("lattice_span", DEFAULT_LATTICE_SPAN)
     chordwise = config.get("lattice_chord", DEFAULT_LATTICE_CHORD)
     span = refs["span_m"]
     lattice = RingLattice.build(surfaces, spanwise, chordwise, span)
     strip_lattice = RingLattice.build(surfaces, spanwise, 1, span, strip_theory=True)
+    if folder is not None:
+        save_panels(folder, "vortex-ring-lattice", lattice.panels)
+        save_panels(folder, "thin-airfoil-strips", strip_lattice.panels)
     totals, bands, strip_bands = [], [], []
     for alpha in config["alpha_deg"]:
         row, strips = lattice_case(alpha, name, lattice, config, refs, pressure)
@@ -390,12 +396,14 @@ def solve_lattice(name, surfaces, config, refs, pressure):
     return totals, bands, strip_bands
 
 
-def check_lattice(name, surfaces, config, refs, totals):
+def check_lattice(name, surfaces, config, refs, totals, folder=None):
     target = config["mass_kg"] * 9.80665
     baseline = min(totals, key=lambda row: abs(row["lift_N"] - target))
     spanwise = config.get("lattice_span", DEFAULT_LATTICE_SPAN)
     chordwise = config.get("lattice_chord", DEFAULT_LATTICE_CHORD)
     refined = RingLattice.build(surfaces, spanwise + 1, chordwise + 2, refs["span_m"])
+    if folder is not None:
+        save_panels(folder, "refined-lattice", refined.panels)
     alpha = baseline["alpha_deg"]
     row, _ = lattice_case(alpha, name, refined, config, refs, False)
     speed = config["speed_m_s"]
@@ -430,9 +438,9 @@ def analyze_model(model, name, folder, config, project, sets, jobs, pressure):
                     group["totals"].append(row)
                     group["bands"].extend(strips)
     else:
-        group["totals"], group["bands"], group["strip_bands"] = solve_lattice(name, surfaces, config, refs, pressure)
+        group["totals"], group["bands"], group["strip_bands"] = solve_lattice(name, surfaces, config, refs, pressure, folder)
         try:
-            group["mesh_check"] = check_lattice(name, surfaces, config, refs, group["totals"])
+            group["mesh_check"] = check_lattice(name, surfaces, config, refs, group["totals"], folder)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
             failures.append(f"{name} lattice refinement failed ({error}).")
     print(f"{name} solved {len(group['totals'])}/{len(config['alpha_deg'])} angles", file=sys.stderr, flush=True)

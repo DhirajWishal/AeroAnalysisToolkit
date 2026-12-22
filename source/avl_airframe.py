@@ -19,6 +19,7 @@ from .avl_geometry import fit_outline, fit_avl_airframe
 from .full_airframe import plot_planform, projected_planform
 from .geometry import body_transform
 from .screening import model_tag, plt, write_csv
+from .viewer_geometry import save_sections
 
 
 GRIDS = {"coarse": (4, (24, 10, 8), 16), "medium": (6, (40, 16, 12), 24),
@@ -351,6 +352,8 @@ def analyze(model, folder, config, args):
     fit_config = dict(config, step_deflection_mm=config["step_deflection_mm"] / 2,
                       step_angular_deflection_rad=config["step_angular_deflection_rad"] * 0.75)
     mesh, surfaces, body, info = fit_avl_airframe(model, fit_config, preset)
+    mesh.export(folder / "cad-body.stl")
+    save_sections(folder, surfaces)
     planform = projected_planform(mesh)
     fitted = fit_outline(surfaces, body)
     plot_planform(folder, planform, fitted)

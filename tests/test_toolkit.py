@@ -6,6 +6,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import shapely
 import trimesh
@@ -43,6 +44,24 @@ class ToolkitTests(unittest.TestCase):
         self.assertEqual([float(row["alpha_deg"]) for row in rows], [-4, 0, 4])
         self.assertAlmostEqual(float(rows[1]["CL"]), 0, places=6)
         self.assertGreater(float(rows[-1]["CL"]), 0.2)
+        self.assertEqual(result.to_dict()["reports"]["html"], str(result.html_report))
+        self.assertTrue(result.html_report.is_file())
+        with ZipFile(result.archive) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn("index.html", archive.namelist())
+            self.assertIn("viewer/scene.js", archive.namelist())
+            self.assertTrue(archive.read(f"viewer/documents/{output.name}").startswith(b"%PDF-"))
+            self.assertEqual(archive.read(f"viewer/inputs/01/{self.model.name}"), self.model.read_bytes())
+            run = json.loads(archive.read("viewer/run.js").decode().split("=", 1)[1].strip().removesuffix(";"))
+            full = next(group for group in run["groups"] if group["stage"] == "Full-airframe solver")
+            self.assertEqual({layer["label"] for layer in full["layers"]},
+                             {"CAD surface", "vortex ring lattice", "thin airfoil strips", "refined lattice"})
+            self.assertTrue(full["sections"][0]["xy"])
+            table = next(file for file in run["files"] if file["name"] == "full-airframe/totals.csv")
+            payload = archive.read(f"viewer/data/{table['data']}.js")
+            data = json.loads(payload.decode().split("=", 1)[1].strip().removesuffix(";"))
+            column = data["headers"].index("alpha_deg")
+            self.assertEqual([row[column] for row in data["rows"]], [row["alpha_deg"] for row in rows])
 
     def test_cli_batch_keeps_geometry_for_a_valid_model_when_one_fails(self):
         (self.folder / "Broken.stl").write_text("invalid", encoding="ascii")

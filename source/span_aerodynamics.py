@@ -105,7 +105,7 @@ def fit_airplane(mesh, config):
     return asb.Airplane(
         wings=wings, xyz_ref=refs["moment_xyz_m"],
         s_ref=refs["area_m2"], b_ref=refs["span_m"], c_ref=refs["mac_m"],
-    ), details
+    ), details, origin
 
 
 def discretize_span(airplane, elements):

@@ -237,6 +237,7 @@ def avl_details(cases, destination, config, failures=(), level=2):
 
 def regenerate_avl_report(directory):
     """Regenerate the reports in a saved AVL run directory without running a solver."""
+    from .html_report import write_html_report
     from .pdf_report import render_pdf
     from .screening import model_tag
 
@@ -279,6 +280,7 @@ def regenerate_avl_report(directory):
     if mesh_report.is_file():
         sections.append(embed_report(mesh_report, md))
     sections.append(avl_details(cases, md, settings, notes))
+    sections.append("[Open the offline results explorer](index.html)")
     contents = "\n\n".join(sections)
     # Stage both formats beside their destinations so the PDF's local links stay relative to the run.
     with NamedTemporaryFile(dir=directory, suffix=".md", delete=False) as stream:
@@ -292,4 +294,8 @@ def regenerate_avl_report(directory):
     finally:
         draft_md.unlink(missing_ok=True)
         draft_pdf.unlink(missing_ok=True)
+    models = {Path(model["path"]): model["name"] for model in manifest.get("models", [])}
+    if not models:
+        models = {Path(path): Path(path).name for path in settings.get("models", [])}
+    write_html_report(directory, md, pdf, settings, models, {"avl": failures}, avl_cases=cases)
     return pdf

@@ -20,7 +20,7 @@ def make_parser():
                         help="STEP/STL file or directory. Repeat for multiple inputs.")
     inputs.add_argument("--request", metavar="FILE", help="Read a complete JSON request from FILE or - for stdin")
     inputs.add_argument("--report-from", type=Path, metavar="DIRECTORY",
-                        help="Regenerate Markdown and PDF from a saved AVL run directory")
+                        help="Regenerate reports and the offline explorer from a saved AVL run directory")
     parser.add_argument("--config", type=Path, help="JSON overrides for the toolkit defaults")
     parser.add_argument("--output", "--out", type=Path,
                         help="Empty or new output directory, or a new .pdf or .md report path")
@@ -90,8 +90,12 @@ def main(argv=None, *, default_config=None):
             if args or output is not None:
                 raise ValueError("--report-from uses the saved flight conditions and writes to the saved run directory")
             pdf = regenerate_avl_report(saved_run)
-            print(json.dumps({"reports": {"markdown": str(pdf.with_suffix('.md')), "pdf": str(pdf)}})
-                  if json_output else pdf, flush=True)
+            if json_output:
+                print(json.dumps({"reports": {"markdown": str(pdf.with_suffix(".md")), "pdf": str(pdf),
+                                              "html": str(pdf.with_name("index.html"))},
+                                  "archive": str(pdf.with_name("results.zip"))}), flush=True)
+            else:
+                print(pdf, flush=True)
             return 0
         if request_path is None:
             if output is None:
@@ -115,4 +119,6 @@ def main(argv=None, *, default_config=None):
             return 2
         parser.error(message)
     print(json.dumps(result.to_dict()) if json_output else result.pdf_report, flush=True)
+    if not json_output:
+        print(f"Offline viewer: {result.html_report}\nZIP archive: {result.archive}", file=sys.stderr, flush=True)
     return int(bool(result.failure_count))

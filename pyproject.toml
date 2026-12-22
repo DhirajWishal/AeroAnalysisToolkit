@@ -15,12 +15,13 @@ aero-analysis = "source.cli:main"
 aero-recommend-airfoils = "source.recommend_airfoils:main"
 
 [tool.setuptools]
-packages = ["source", "source.data"]
+packages = ["source", "source.data", "source.viewer_assets"]
 
 [tool.setuptools.package-dir]
 "source.data" = "data"
 
 [tool.setuptools.package-data]
+"source.viewer_assets" = ["*.html", "*.css", "*.js"]
 "source.data" = ["defaults.json"]
 
 [tool.setuptools.dynamic]

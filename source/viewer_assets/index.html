@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="site-kind" content="software">
+  <meta name="page-type" content="software">
+  <title>Aero Analysis Toolkit | Results explorer</title>
+  <link rel="stylesheet" href="viewer/styles.css">
+  <script>window.aeroData = Object.create(null);</script>
+  <script defer src="viewer/run.js"></script>
+  <script defer src="viewer/scene.js"></script>
+  <script defer src="viewer/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to results</a>
+  <header class="topbar">
+    <div class="wrap brand-row">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">◈</span> Aero Analysis Toolkit</div>
+      <div class="top-actions"><span id="offline" class="mono"><i></i> Offline results</span><a id="pdf" class="button" download>Download PDF</a></div>
+    </div>
+  </header>
+  <main id="workspace" class="wrap">
+    <div class="run-heading">
+      <div><p id="run-date" class="mono run-date" hidden></p><h1 id="run-title">Analysis results</h1></div>
+      <div id="run-status" class="status" role="status"></div>
+    </div>
+    <dl id="conditions" class="conditions" hidden></dl>
+    <noscript><p class="notice">Enable JavaScript to inspect the geometry and tables. The analysis reports and raw files are in this folder.</p></noscript>
+    <p id="error" class="notice" role="alert" hidden></p>
+    <nav class="tabs" aria-label="Results views">
+      <button type="button" data-view="geometry" aria-pressed="true">Geometry</button>
+      <button type="button" data-view="data" aria-pressed="false">Data tables</button>
+      <button type="button" data-view="report" aria-pressed="false">Report</button>
+      <button type="button" data-view="files" aria-pressed="false">Files</button>
+    </nav>
+    <div id="geometry" class="view">
+      <div class="geometry-layout">
+        <section class="panel viewport" aria-labelledby="viewport-title">
+          <div class="panel-heading viewport-heading">
+            <div><h2 id="viewport-title">3D viewport</h2><p id="scene-caption" class="muted"></p></div>
+            <div class="controls" aria-label="Camera controls">
+              <button type="button" data-camera="iso" title="Isometric view" aria-pressed="true">Iso</button>
+              <button type="button" data-camera="top" title="Top view">Top</button>
+              <button type="button" data-camera="side" title="Side view">Side</button>
+              <button type="button" data-camera="front" title="Front view">Front</button>
+              <button type="button" id="fit">Fit</button>
+              <button type="button" data-zoom="0.8" aria-label="Zoom out">−</button>
+              <button type="button" data-zoom="1.25" aria-label="Zoom in">+</button>
+            </div>
+          </div>
+          <div class="scene">
+            <canvas id="canvas" tabindex="0" aria-label="Interactive 3D geometry" aria-describedby="camera-help"></canvas>
+            <p id="scene-message" class="scene-message" role="status">Loading geometry…</p>
+            <div class="axis-key mono" aria-hidden="true"><span>X aft</span><span>Y span</span><span>Z up</span></div>
+          </div>
+          <div class="viewport-footer">
+            <span id="camera-help">Drag or use arrow keys to orbit · Shift + drag to pan · Scroll or use + / − to zoom</span>
+            <span id="geometry-count" class="mono"></span>
+          </div>
+        </section>
+        <aside class="panel layers" aria-labelledby="layers-title">
+          <div class="panel-heading"><h2 id="layers-title">Geometry layers</h2><p class="muted">Compare source, fit and solver geometry by stage.</p></div>
+          <div class="layer-settings">
+            <label>Model<select id="model"></select></label>
+            <label>Stage<select id="stage"></select></label>
+            <label>Render mode<select id="render"><option value="surface">Surface</option><option value="both">Surface + edges</option><option value="edges">Wireframe</option></select></label>
+          </div>
+          <div id="layer-list" class="layer-list"></div>
+        </aside>
+      </div>
+      <section class="panel sections" aria-labelledby="sections-title">
+        <div class="panel-heading"><h2 id="sections-title">Section inspector</h2><p class="muted">Inspect a fitted profile or cut the active mesh along a body axis.</p></div>
+        <div class="section-layout">
+          <div class="section-controls">
+            <label>Section<select id="section"></select></label>
+            <div id="slice-controls" hidden>
+              <label>Slice axis<select id="slice-axis"><option value="1">Y · span</option><option value="0">X · aft</option><option value="2">Z · up</option></select></label>
+              <label>Position (m)<input id="slice-position" type="number" step="any"></label>
+              <input id="slice-range" type="range" step="any" aria-label="Slice position in metres">
+            </div>
+            <dl id="section-details" class="section-details" hidden></dl>
+          </div>
+          <div id="section-plot" class="plot"><canvas id="section-canvas" role="img" aria-label="Two-dimensional section plot"></canvas><p id="section-empty" class="scene-message"></p></div>
+        </div>
+      </section>
+      <details id="geometry-warnings" class="panel warnings" hidden><summary>Geometry import notes</summary><ul></ul></details>
+    </div>
+    <div id="data" class="view" hidden>
+      <div class="browser-layout">
+        <aside class="panel catalog"><div class="panel-heading"><h2>Data tables</h2><label>Find a table<input id="table-search" type="search" placeholder="Filter by name"></label></div><div id="table-list" class="catalog-list"></div></aside>
+        <section class="panel data-panel" aria-labelledby="table-title">
+          <div class="panel-heading split"><div><h2 id="table-title">Table preview</h2><p id="table-path" class="muted mono"></p></div><a class="button" id="csv-download" download hidden>Download CSV</a></div>
+          <div id="table-content" hidden>
+            <div class="data-controls"><label>Filter rows<input id="row-search" type="search" placeholder="Search all columns"></label><label>Plot X<select id="plot-x"></select></label><label>Plot Y<select id="plot-y"></select></label></div>
+            <div id="table-plot" class="plot table-plot" hidden><canvas id="data-canvas" role="img" aria-label="Scatter plot. All values are available in the table below."></canvas></div>
+            <div class="table-scroll" tabindex="0" aria-label="Data values"><table><thead id="table-head"></thead><tbody id="table-body"></tbody></table></div>
+            <div class="pager"><span id="row-count" class="mono" role="status"></span><button id="prev" type="button">Previous</button><button id="next" type="button">Next</button></div>
+            <div id="point-detail" hidden><h3 id="point-title">Data point</h3><dl id="point-values"></dl></div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div id="report" class="view" hidden>
+      <section class="panel report"><div class="panel-heading split"><h2>Run report</h2><a class="button" id="markdown" download>Download Markdown</a></div><article id="report-content" class="report-content"></article></section>
+    </div>
+    <div id="files" class="view" hidden>
+      <div class="browser-layout">
+        <aside class="panel catalog"><div class="panel-heading"><h2>Run files</h2><label>Find a file<input id="file-search" type="search" placeholder="Filter by path"></label></div><div id="file-list" class="catalog-list"></div></aside>
+        <section class="panel file-panel" aria-labelledby="file-title"><div class="panel-heading split"><div><h2 id="file-title">File preview</h2><p id="file-path" class="muted mono"></p></div><a class="button" id="file-download" download hidden>Download file</a></div><div id="file-preview"></div></section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

@@ -12,7 +12,15 @@ python examples/make_wing.py results/wing.stl
 aero-analysis --model results/wing.stl --stl-units m --speed 16 --mass 2 --output results/wing
 ```
 
-The example is a 1.5 m span rectangular NACA 0012 wing. The command writes PDF and Markdown reports, CAD and solver plots, CSV tables, and resolved settings. Use `python -m source` wherever the console script is unavailable.
+The example is a 1.5 m span rectangular NACA 0012 wing. The command writes PDF and Markdown reports, CAD and solver plots, CSV tables, resolved settings, and an offline results explorer. Use `python -m source` wherever the console script is unavailable.
+
+## Explore and share a run
+
+Open `index.html` in the output directory to explore the results. To share a run, send `results.zip`. Extract the archive and open the extracted `index.html` directly in a browser. The bundle includes the original input files, generated data, reports, and viewer assets. It works without a server or internet connection. For an explicit `.pdf` or `.md` output, look for the browser entry point and ZIP in the sibling `<stem>-files/` directory.
+
+- **Geometry** lets you choose a model and analysis stage, toggle the available CAD, mesh, lattice and wake layers, and switch between surfaces and wireframes. The section inspector shows measured or fitted profiles when saved, and can slice a visible mesh at a chosen X, Y, or Z coordinate. Geometry is displayed in metres. The AVL grids show the lifting-surface panel layout from the saved solver inputs.
+- **Data tables** lets you search and sort the complete CSV results, plot numeric columns, and open any row to see its full values.
+- **Report** renders the analysis with its figures. **Files** provides the original data, input geometry, settings, solver files, and logs for download.
 
 ## Recommend airfoils
 
@@ -98,7 +106,7 @@ cat run-request.json | aero-analysis --request -
 
 Relative paths resolve from the request file's directory, or from the working directory when reading stdin. Tool paths in a separate config file resolve from that file's directory. From Python, pass a decoded object to `source.analyze_request(request)` and set `base_dir` if the paths should resolve from another directory.
 
-With `--request`, or with regular flags and `--json`, stdout contains the same versioned JSON object as `run.json`. Progress goes to stderr. Exit code **0** means all requested stages completed, **1** means a stage reported failures and available results were retained, and **2** means the command could not complete the run. Check `status` and `stages` before consuming results. The `tables` array lists available CSV paths relative to `output_dir`. Report and settings paths are absolute. Tables with a `model` column use the model `name` from the manifest.
+With `--request`, or with regular flags and `--json`, stdout contains the same versioned JSON object as `run.json`. Progress goes to stderr. Exit code **0** means all requested stages completed, **1** means a stage reported failures and available results were retained, and **2** means the command could not complete the run. Check `status` and `stages` before consuming results. The `tables` array lists available CSV paths relative to `output_dir`. Report, settings, and archive paths are absolute. The browser entry point is under `reports.html`. Tables with a `model` column use the model `name` from the manifest.
 
 ```python
 from source import AnalysisOptions, analyze
@@ -113,6 +121,7 @@ for table in result.tables:
     print(table)
 
 print(result.failure_count, result.manifest)
+print(result.html_report, result.archive)
 ```
 
 `analyze()` accepts a file, directory, or iterable of paths and returns an `AnalysisResult`. In a Windows script, protect the entry point with `if __name__ == "__main__":` when using multiprocessing for lifting-surface batches.
@@ -140,4 +149,4 @@ STL screening, the built-in lattice, and the Python lifting-surface solvers use 
 | `avl_executable` | MIT AVL executable for CAD-derived AVL analysis. |
 | `xfoil` and `airfoil_folder` | Optional XFOIL executable and directory of `.dat` airfoils for section-polar comparisons. |
 
-See the [TALON example](examples/README.md) for model-specific solver settings and commands. To rebuild both report formats from saved AVL tables and plots, run `python analysis.py --report-from results/my-avl-run` (or `aero-analysis --report-from results/my-avl-run`). This replaces `REPORT.md` and `REPORT.pdf` in that directory without rerunning the solver. To render an existing Markdown report as a new PDF, use `python -m source.pdf_report results/wing/REPORT.md`.
+See the [TALON example](examples/README.md) for model-specific solver settings and commands. To rebuild the reports and offline explorer from saved AVL artifacts, run `python analysis.py --report-from results/my-avl-run` (or `aero-analysis --report-from results/my-avl-run`). The command uses the data available in that directory without rerunning the solver. To render an existing Markdown report as a new PDF, use `python -m source.pdf_report results/wing/REPORT.md`.

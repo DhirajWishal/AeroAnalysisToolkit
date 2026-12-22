@@ -292,5 +292,6 @@ def write_report(path, out, config, models, refinement, sections, failure_count)
         lines.extend(["", f"[Tessellation comparison CSV]({report_link(out / 'tessellation_check.csv', path.parent)})"])
     for section in sections:
         lines.extend(["", embed_report(section, path)])
+    lines.extend(["", f"[Open the offline results explorer]({report_link(out / 'index.html', path.parent)})"])
     with path.open("x", encoding="utf-8") as file:
         file.write("\n".join(lines) + "\n")

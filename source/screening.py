@@ -23,6 +23,7 @@ from shapely.affinity import translate
 from .aerodynamics import (airfoil_sweep, conditions, make_wing, normalized_foil,
                            reference, required_lift, wing_sweep)
 from .geometry import fit_main_wing, geometry_metrics, load_mesh
+from .viewer_geometry import save_panels, save_sections, vlm_panels
 
 SOURCE = Path(__file__).resolve().parent
 ROOT = SOURCE.parent
@@ -91,7 +92,7 @@ def vspaero_sweep(out, stations, foils, refs, config, project=None, sets=(0, -1)
                                          timeout=300, check=False)
             except (OSError, subprocess.TimeoutExpired) as error:
                 return [], f"VSPAERO failed ({error})"
-        for filename in ("job.json", "wing.vsp3", "wing.polar"):
+        for filename in ("job.json", "wing.vsp3", "wing.polar", "wing.vspgeom", "wing.vkey", "wing.csf"):
             if (work / filename).is_file():
                 shutil.copyfile(work / filename, out / filename)
         if process.returncode or not (out / "wing.polar").is_file():
@@ -227,6 +228,9 @@ def run_screening(models, config, out, *, geometry_only=False, tip_twist_delta=(
         print(f"Screening {name}", file=sys.stderr, flush=True)
         try:
             mesh = load_mesh(model, config)
+            folder = out / model_tag(index, model)
+            folder.mkdir()
+            mesh.export(folder / "cad-body.stl")
             data, top, side, frontal = geometry_metrics(mesh, probes)
             x_min, _, z_min = mesh.bounds[0]
             center = mesh.bounds[:, 1].mean()
@@ -243,8 +247,12 @@ def run_screening(models, config, out, *, geometry_only=False, tip_twist_delta=(
                                            z_le_m=row[2], chord_m=row[3], twist_deg=row[4],
                                            extrapolated=number in (0, len(stations) - 1)))
             foils = [normalized_foil(f"CAD section {number}", section.foil) for number, section in enumerate(sections)]
+            origin = np.array([x_min, center, sections[0].leading[2]])
+            save_sections(folder, [make_wing(stations, foils)], origin, measured=sections)
             for tip_delta in dict.fromkeys([0.0, *tip_twist_delta]):
                 wing = make_wing(stations, foils, tip_delta)
+                if tip_delta == 0:
+                    save_panels(folder, "screening-vlm", vlm_panels([wing], 5, spanwise=5), origin)
                 refs = reference(wing)
                 scenario = dict(model=name, tip_twist_delta_deg=tip_delta, wing_area_m2=refs["area_m2"],
                                 wing_span_m=refs["span_m"], wing_mac_m=refs["mac_m"])

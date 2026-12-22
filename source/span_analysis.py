@@ -7,9 +7,10 @@ import sys
 import numpy as np
 from scipy.optimize import brentq
 
-from .screening import plt, write_csv
+from .screening import model_tag, plt, write_csv
 from .geometry import load_mesh
 from .span_aerodynamics import SpanSolvers, discretize_span, fit_airplane
+from .viewer_geometry import save_panels, save_sections, vlm_panels
 
 SOLVERS = {"Lifting line": "lifting_line", "VLM": "vlm"}
 SURFACES = ("Main wing", "V-tail")
@@ -68,8 +69,13 @@ def matched_alpha(angles, cases, solver, target):
     return alpha, cases[alpha]
 
 
-def analyze_model(model, name, config):
-    airplane, details = fit_airplane(load_mesh(model, config), config)
+def analyze_model(model, name, config, folder=None):
+    mesh = load_mesh(model, config)
+    airplane, details, origin = fit_airplane(mesh, config)
+    if folder is not None:
+        save_sections(folder, airplane.wings)
+        mesh.vertices -= origin
+        mesh.export(folder / "cad-body.stl")
     minimum_elements = 2 * sum(len(wing.xsecs) - 1 for wing in airplane.wings)
     elements = config.get("span_elements")
     if elements is None:
@@ -79,6 +85,10 @@ def analyze_model(model, name, config):
                        span_subdivisions=1, chordwise_resolution=VLM_CHORDWISE_PANELS)
     finer = SpanSolvers(discretize_span(airplane, check_elements), config,
                         span_subdivisions=1, chordwise_resolution=VLM_CHORDWISE_PANELS)
+    if folder is not None:
+        for label, solver in (("baseline", span), ("refined", finer)):
+            save_panels(folder, f"{label}-vlm", vlm_panels(solver.airplane.wings, solver.chordwise_resolution))
+            save_panels(folder, f"{label}-lifting-line", vlm_panels(solver.airplane.wings, 1, camber=False))
     angles = sorted(map(float, config["alpha_deg"]))
     target = config["mass_kg"] * 9.80665
     totals, strips, level, refinement, geometry, profiles, errors = [], [], [], [], [], [], []
@@ -294,7 +304,8 @@ def run_spanwise(models, config, out, jobs=1):
         workers = min(workers, 61)
     executor = ProcessPoolExecutor if workers > 1 else ThreadPoolExecutor
     with executor(max_workers=workers) as pool:
-        pending = [(name, pool.submit(analyze_model, model, name, config)) for model, name in models.items()]
+        pending = [(name, pool.submit(analyze_model, model, name, config, out / model_tag(i, model)))
+                   for i, (model, name) in enumerate(models.items(), 1)]
         for name, job in pending:
             try:
                 result = job.result()

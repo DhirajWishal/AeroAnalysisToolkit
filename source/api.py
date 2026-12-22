@@ -77,6 +77,14 @@ class AnalysisResult:
         return self.output_dir / "run.json"
 
     @property
+    def html_report(self) -> Path:
+        return self.output_dir / "index.html"
+
+    @property
+    def archive(self) -> Path:
+        return self.output_dir / "results.zip"
+
+    @property
     def failure_count(self) -> int:
         return sum(self.stage_failures.values())
 
@@ -88,7 +96,9 @@ class AnalysisResult:
             "failure_count": self.failure_count,
             "output_dir": str(self.output_dir),
             "manifest": str(self.manifest),
-            "reports": {"markdown": str(self.markdown_report), "pdf": str(self.pdf_report)},
+            "reports": {"markdown": str(self.markdown_report), "pdf": str(self.pdf_report),
+                        "html": str(self.html_report)},
+            "archive": str(self.archive),
             "settings": str(self.output_dir / "settings_used.json"),
             "models": [{"path": str(path), "name": name} for path, name in self.models.items()],
             "stages": {name: {"failure_count": count} for name, count in self.stage_failures.items()},
@@ -103,7 +113,7 @@ def analyze(
     options: AnalysisOptions | None = None,
     base_dir: str | Path | None = None,
 ) -> AnalysisResult:
-    """Analyze STEP/STL files or directories and write reports, CSVs, and a JSON manifest.
+    """Analyze STEP/STL files and write reports, an offline explorer, and a ZIP.
 
     The output must be a new or empty directory or a new .pdf or .md path.
     Relative paths resolve from base_dir, which defaults to the working directory.
@@ -112,6 +122,7 @@ def analyze(
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     from source.config import load_config
+    from source.html_report import write_html_report
     from source.pdf_report import render_pdf
     from source.run_report import output_paths, write_report
     from source.screening import choose_models
@@ -182,6 +193,7 @@ def analyze(
     render_pdf(report, pdf, attachments=attachments)
     result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
     result.manifest.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    write_html_report(out, report, pdf, resolved, named, stage_failures, attachments=attachments)
     return result
 
 
