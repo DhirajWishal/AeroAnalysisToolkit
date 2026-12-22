@@ -1,6 +1,7 @@
 """Assemble solver reports and reserve their output paths."""
 
 import csv
+from datetime import UTC, datetime
 import json
 import math
 import os
@@ -55,28 +56,48 @@ def markdown_table(headers, rows, text_columns=1):
             *(line(row) for row in rows)]
 
 
-def summary_header(rows, config, path, metadata, *, aerodynamic):
-    if aerodynamic:
-        columns = (("area_m2", "Area (m²)", ".4f"), ("alpha_deg", "AoA (°)", ".3f"),
-                   ("lift_N", "Lift (N)", ".2f"), ("drag_est_N", "Est. drag (N)", ".3f"),
-                   ("LD_est", "L/D", ".2f"), ("Cm", "Cm", "+.4f"))
-    else:
-        columns = (("span_m", "Span (m)", ".3f"), ("area_m2", "Top area (m²)", ".4f"))
-        if any("top_difference_pct" in row for row in rows):
-            columns += (("top_difference_pct", "Top mesh Δ (%)", ".4g"),
-                        ("side_difference_pct", "Side mesh Δ (%)", ".4g"))
+def measurement(value, spec, unit):
+    formatted = metric(value, spec)
+    separator = "" if unit == "°" else " "
+    return formatted if formatted == "—" else f"{formatted}{separator}{unit}"
+
+
+def summary_header(rows, config, path, metadata):
     title = re.sub(r"\.(?:step|stp|stl)$", "", rows[0]["model"], flags=re.IGNORECASE) if len(rows) == 1 else "Batch"
     summary = []
     for row in rows:
-        summary.extend((("Model", row["model"]), ("Result", row["basis"])))
-        summary.extend((label, metric(row.get(key), spec)) for key, label, spec in columns)
-    lines = [f"# {title} Analysis", "", *markdown_table(("Field", "Value"), summary, text_columns=2)]
-    fields = (("speed_m_s", "m/s"), ("altitude_m", "m altitude"), ("mass_kg", "kg reference mass"))
-    conditions = " · ".join(f"{config[key]:g} {units}" for key, units in fields if key in config)
-    if metadata.is_file():
-        conditions += (" · " if conditions else "") + f"[Run inputs]({report_link(metadata, path.parent)})"
-    if conditions:
-        lines += ["", conditions]
+        timestamp = row.get("analysis_started_at") or config.get("analysis_started_at")
+        date = datetime.fromisoformat(timestamp).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC") if timestamp else "—"
+        if row.get("timestamp_from_result"):
+            date += " (saved results)"
+        dimensions = []
+        for key, label, spec, unit in (
+            ("span_m", "span", ".3f", "m"), ("area_m2", "reference area", ".5f", "m²"),
+            ("chord_m", "reference chord", ".5f", "m"),
+        ):
+            value = measurement(row.get(key), spec, unit)
+            if value != "—":
+                dimensions.append(f"{label} {value}")
+        geometry = " · ".join(dimensions) or row["basis"]
+        summary.extend((
+            ("Model", row["model"]),
+            ("Analysis date and time", date),
+            ("Airspeed", measurement(row.get("speed_m_s", config.get("speed_m_s")), "g", "m/s")),
+            ("Altitude", measurement(row.get("altitude_m", config.get("altitude_m")), "g", "m")),
+            ("Assumed mass", measurement(row.get("mass_kg", config.get("mass_kg")), "g", "kg")),
+            ("Geometry", geometry),
+            ("Required angle of attack", measurement(row.get("alpha_deg"), ".3f", "°")),
+            ("Lift (N)", metric(row.get("lift_N"), ".2f")),
+            ("Cl", metric(row.get("CL"), ".5f")),
+            ("Estimated drag (N)", metric(row.get("drag_est_N"), ".3f")),
+            ("Cd", metric(row.get("CD_est"), ".6f")),
+            ("Cl / Cd", metric(row.get("LD_est"), ".2f")),
+            ("Cm", metric(row.get("Cm"), "+.4f")),
+        ))
+    lines = [f"# {title} Analysis", "", "## Summary", "",
+             *markdown_table(("Field", "Value"), summary, text_columns=2)]
+    if metadata is not None and metadata.is_file():
+        lines += ["", f"[Run inputs]({report_link(metadata, path.parent)})"]
     return lines
 
 
@@ -137,7 +158,7 @@ def panel_lift_match(cases, config):
             continue
         fraction = (target - left) / (right - left)
         match = {key: float(low[key]) + fraction * (float(high[key]) - float(low[key]))
-                 for key in ("alpha_deg", "Cm", "drag_est_N") if low.get(key) and high.get(key)}
+                 for key in ("alpha_deg", "CL", "CD_est", "Cm", "drag_est_N") if low.get(key) and high.get(key)}
         drag = match.get("drag_est_N")
         return dict(match, lift_N=target, LD_est=target / drag if drag and drag > 0 else None)
     return {}
@@ -172,34 +193,33 @@ def summarize_models(out, config, models):
             sweep = [{key: float(row[key]) for key in ("alpha_deg", "CL", "CD", "Cm")} for row in data]
             matched = required_lift(sweep, {"area_m2": float(area)}, config) if len(sweep) > 1 else {}
             basis = "VSPAERO" if config.get("airframe_solver") == "panel" else "Vortex-ring lattice"
-            base.update(area_m2=area, span_m=data[0]["ref_span_m"], basis=basis)
+            base.update(area_m2=area, span_m=data[0]["ref_span_m"], chord_m=data[0]["ref_chord_m"], basis=basis)
             base.update(lift_match_summary(matched, target))
         elif (out / "vspaero").is_dir():
             refs = read_metadata(out / "vspaero" / tag / "references.json")
             if refs:
                 cases = [row for row in rows["panel"] if row.get("accepted", "True").lower() == "true"]
                 basis = "Geometry only" if config.get("geometry_only") else "VSPAERO"
-                base.update(area_m2=refs.get("area_m2"), span_m=refs.get("span_m"), basis=basis)
+                base.update(area_m2=refs.get("area_m2"), span_m=refs.get("span_m"), chord_m=refs.get("mac_m"), basis=basis)
                 base.update(panel_lift_match(cases, config))
         elif match := next((row for row in rows["span"] if row["solver"] == "Lifting line"), None):
             base.update(basis="Lifting line", alpha_deg=match.get("alpha_deg"), lift_N=match.get("lift_N"),
-                        drag_est_N=match.get("drag_N"), LD_est=match.get("L_over_D"), Cm=match.get("Cm"))
+                        CL=match.get("CL"), CD_est=match.get("CD"), drag_est_N=match.get("drag_N"),
+                        LD_est=match.get("L_over_D"), Cm=match.get("Cm"))
         elif match := next((row for row in rows["wing"] if float(row["tip_twist_delta_deg"]) == 0), None):
-            base.update(basis="AeroBuildup", area_m2=match["wing_area_m2"], span_m=match["wing_span_m"])
+            base.update(basis="AeroBuildup", area_m2=match["wing_area_m2"], span_m=match["wing_span_m"],
+                        chord_m=match["wing_mac_m"])
             base.update(lift_match_summary(match, target))
         elif rows["mesh"] and not geometry:
             base["basis"] = "STEP mesh accepted"
-        for row in rows["mesh"]:
-            if row["tier"] == config.get("mesh_level"):
-                base[f"{row['view']}_difference_pct"] = row["difference_pct"]
-                if row["view"] == "top" and not geometry:
-                    base["area_m2"] = row.get("reference_area_m2")
         yield base
 
 
 def lift_match_summary(match, target):
     angle = match.get("alpha_to_match_lift_deg")
     return dict(alpha_deg=angle, lift_N=target if angle not in (None, "") else None,
+                CL=match.get("CL_required") if angle not in (None, "") else None,
+                CD_est=match.get("CD_at_required_lift"),
                 drag_est_N=match.get("wing_drag_at_required_lift_N"), LD_est=match.get("wing_L_over_D_at_required_lift"),
                 Cm=match.get("Cm_at_required_lift"))
 
@@ -251,8 +271,8 @@ def refinement_summary(coarse, fine, out):
 
 def write_report(path, out, config, models, refinement, sections, failure_count):
     rows = list(summarize_models(out, config, models))
-    geometry_only = config.get("geometry_only") or config.get("check_meshes_only")
-    lines = summary_header(rows, config, path, out / "settings_used.json", aerodynamic=not geometry_only)
+    metadata = None if (out / "avl").is_dir() else out / "settings_used.json"
+    lines = summary_header(rows, config, path, metadata)
     lines.extend(tools_section(analysis_tools(out, config, models)))
     if failure_count:
         lines.extend(["", "Some analyses were incomplete. Available results and failure details appear below."])

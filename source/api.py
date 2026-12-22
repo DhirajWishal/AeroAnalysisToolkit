@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
+from datetime import UTC, datetime
 import json
 import math
 import os
@@ -145,6 +146,7 @@ def analyze(
     named = {path: path.name if copies[path.name] == 1 else f"{i}: {path.name}" for i, path in enumerate(paths, 1)}
     resolved = dict(
         config, models=[str(path) for path in named], analysis_scope=args.analysis_scope,
+        analysis_started_at=datetime.now(UTC).isoformat(timespec="seconds"),
         vspaero=args.vspaero, wing_baseline=args.wing_baseline, vsp_project=str(project) if project else None,
         vsp_thick_set=args.vsp_thick_set, vsp_thin_set=args.vsp_thin_set, geometry_only=args.geometry_only,
         skip_xfoil=args.skip_xfoil, skip_vsp=args.skip_vsp, skip_spanwise=args.skip_spanwise,
@@ -172,7 +174,12 @@ def analyze(
         sections.extend(reports)
         stage_failures.update(failures)
     write_report(report, out, resolved, named, refinement, sections, sum(stage_failures.values()))
-    render_pdf(report, pdf)
+    attachments = None
+    if (out / "avl").is_dir():
+        from source.avl_report import avl_data_files
+
+        attachments = avl_data_files(sorted(path for path in (out / "avl").iterdir() if path.is_dir()))
+    render_pdf(report, pdf, attachments=attachments)
     result = AnalysisResult(out, report, pdf, named, stage_failures, tuple(sorted(out.rglob("*.csv"))))
     result.manifest.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
     return result

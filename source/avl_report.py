@@ -1,5 +1,6 @@
 """Build AVL reports from saved solver tables and figures."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -20,7 +21,16 @@ def avl_summary(name, folder, config):
         basis = f"AVL {cruise['grid']} · untrimmed"
     else:
         cruise = {}
-    return dict(cruise, model=name, basis=basis, area_m2=refs.get("area_m2"), span_m=refs.get("span_m"))
+    summary = dict(cruise, model=name, basis=basis, area_m2=refs.get("area_m2"), span_m=refs.get("span_m"),
+                   chord_m=refs.get("mac_m"))
+    summary.update({key: refs[key] for key in ("speed_m_s", "altitude_m", "mass_kg", "analysis_started_at")
+                    if key in refs})
+    if "analysis_started_at" not in summary and not config.get("analysis_started_at"):
+        artifact = folder / ("cruise_sensitivity.csv" if cruises else "references.json")
+        if artifact.is_file():
+            saved_at = datetime.fromtimestamp(artifact.stat().st_mtime, UTC)
+            summary.update(analysis_started_at=saved_at.isoformat(timespec="seconds"), timestamp_from_result=True)
+    return summary
 
 
 def avl_tools(cases, step_names):
@@ -68,25 +78,83 @@ def results_table(rows, label, columns):
     ))
 
 
-def avl_details(cases, destination, config, failures=(), level=2):
-    def files(folder, *entries):
-        links = []
-        for label, filename in entries:
-            path = folder / filename
-            if path.is_file():
-                markup = "!" if path.suffix == ".png" else ""
-                links.append(f"{markup}[{label}]({report_link(path, destination.parent)})")
-        return " · ".join(links)
+def avl_data_files(folders):
+    folders = tuple(folders)
+    attachments = {}
+    for folder in folders:
+        paths = [folder / filename for filename in (
+            "references.json", "drag_assumptions.json", "cruise_sensitivity.csv", "polar.csv",
+            "fitted_sections.csv", "section_calibration.csv", "section_polars.csv",
+            "xfoil_comparison.csv", "airfoil_comparison.csv", "projection_comparison.csv",
+        )]
+        if cruises := cruise_rows(folder):
+            grid = folder / cruises[-1]["grid"]
+            paths.extend(grid / filename for filename in ("cruise-strips.txt", "cruise-stability.txt"))
+        prefix = f"{folder.name}-" if len(folders) > 1 else ""
+        attachments.update((prefix + path.name, path) for path in paths if path.is_file())
+    return attachments
 
-    lines = []
+
+def fitted_data(folder, heading):
+    sections = (
+        ("Fitted CAD sections", "fitted_sections.csv", "Surface", "surface", (
+            ("x_m", "X (m)", ".4f"), ("y_m", "Y (m)", ".4f"), ("z_m", "Z (m)", ".4f"),
+            ("chord_m", "Chord (m)", ".4f"), ("twist_deg", "Twist (°)", "+.3f"),
+        )),
+        ("Section calibration", "section_calibration.csv", "Surface / solver", "solver", (
+            ("station", "Station", ".0f"), ("y_m", "Y (m)", ".4f"), ("reynolds", "Re", ",.0f"),
+            ("xfoil_panels", "XFOIL panels", ".0f"), ("claf", "CLAF", ".4f"),
+            ("incidence_delta_deg", "Δ incidence (°)", "+.3f"), ("camber_delta", "Δ camber", "+.4f"),
+            ("cl_min", "Min CL", ".3f"), ("cl_max", "Max CL", ".3f"),
+        )),
+        ("Section drag comparison", "xfoil_comparison.csv", "Surface", "surface", (
+            ("reynolds", "Re", ",.0f"), ("CL", "CL", ".4f"), ("XFOIL_CD", "XFOIL CD", ".6f"),
+            ("NeuralFoil_CD", "NeuralFoil CD", ".6f"),
+        )),
+        ("Airfoil station comparison", "airfoil_comparison.csv", "Y (m)", "y_m", (
+            ("cad_thickness_pct", "STEP t/c (%)", ".2f"), ("nominal_thickness_pct", "Nominal t/c (%)", ".2f"),
+            ("camber_rms_vs_nominal_pct_chord", "Camber RMS vs. nominal (% chord)", ".3f"),
+            ("thickness_rms_vs_earlier_pct_chord", "Thickness RMS vs. earlier (% chord)", ".4f"),
+            ("camber_rms_vs_earlier_pct_chord", "Camber RMS vs. earlier (% chord)", ".4f"),
+        )),
+    )
+    for title, filename, label, key, columns in sections:
+        if rows := read_table(folder / filename):
+            columns = tuple(column for column in columns if any(row.get(column[0]) for row in rows))
+            if not columns:
+                continue
+            if key == "solver":
+                labels = ((" / ".join(filter(None, (row.get("surface"), row.get("solver")))), row) for row in rows)
+            elif key == "y_m":
+                labels = ((metric(row.get(key), ".4f"), row) for row in rows)
+            else:
+                labels = ((row.get(key, "—"), row) for row in rows)
+            yield from ["", f"{heading} {title}", "", *results_table(labels, label, columns)]
+
+
+def avl_details(cases, destination, config, failures=(), level=2):
+    def chart(folder, heading, title, label, filename):
+        path = folder / filename
+        return ["", f"{heading} {title}", "", f"![{label}]({report_link(path, destination.parent)})"] if path.is_file() else []
+
+    lines, appendix = [], []
     heading = "#" * level
     for name, folder in cases.items():
         refs = read_metadata(folder / "references.json")
         if not refs:
             continue
+        subsection = heading + "#"
         if len(cases) > 1:
-            lines += ["", f"{heading} {name}", ""]
-        subsection = heading + "#" if len(cases) > 1 else heading
+            appendix += ["", f"{subsection} {name}", "", "The following data are for this model."]
+            subsection += "#"
+        for title, label, filename in (
+            ("Angle-of-attack sweep", "Lift, pitching moment and drag by angle of attack", "polar.png"),
+            ("CAD planform fit", "CAD and aerodynamic planform overlay", "planform_fit.png"),
+            ("Airfoil comparison", "Extracted CAD section and nominal airfoil", "airfoil_comparison.png"),
+            ("Projection checks", "Top and side silhouette overlays", "projection_comparison.png"),
+        ):
+            title = f"{name} · {title}" if len(cases) > 1 else title
+            lines.extend(chart(folder, heading, title, label, filename))
         cruises = cruise_rows(folder)
         if cruises:
             best = cruises[-1]
@@ -94,8 +162,8 @@ def avl_details(cases, destination, config, failures=(), level=2):
             columns = (("vortices", "Vortices", ",.0f"), ("alpha_deg", "AoA (°)", ".3f"),
                        ("CL", "CL", ".5f"), ("Cm", "Cm", "+.5f"), ("CD_induced", "Induced CD", ".6f"),
                        ("drag_est_N", "Drag (N)", ".3f"), ("LD_est", "L/D", ".2f"))
-            lines += ["", f"{subsection} Lattice and stability", "",
-                      *results_table(((row["grid"], row) for row in cruises), "Lattice", columns)]
+            appendix += ["", f"{subsection} Lattice and stability", "",
+                         *results_table(((row["grid"], row) for row in cruises), "Lattice", columns)]
             stability = [(label, metric(best[key], spec)) for key, label, spec in (
                 ("CLa_per_rad", "dCL/dα (1/rad)", "+.3f"), ("Cma_per_rad", "dCm/dα (1/rad)", "+.3f"),
                 ("Xnp_m", "Neutral point aft of nose (m)", ".3f"),
@@ -106,80 +174,64 @@ def avl_details(cases, destination, config, failures=(), level=2):
                 stability += [("Trim angle (°)", metric(trim["alpha_deg"], ".3f")),
                               ("Trim elevator (°)", metric(trim["elevator_deg"], "+.3f"))]
             if stability:
-                lines += ["", *markdown_table(("Finest lattice", "Value"), stability)]
-            lines += ["", ("Pitch moments use the supplied CG." if config.get("avl_cg_m") is not None else
-                           "Pitch moments use a provisional reference. Static margin requires the installed CG."),
-                      "", files(folder, ("Lattice CSV", "cruise_sensitivity.csv"),
-                                ("Native stability", f"{grid}/cruise-stability.txt"),
-                                ("AVL geometry", f"airframe-{grid}.avl"), ("Solver log", f"{grid}/solver.log"))]
-
-            sweep = read_table(folder / "polar.csv")
-            if sweep:
-                columns = (("CL", "CL", ".5f"), ("Cm", "Cm", "+.5f"), ("lift_N", "Lift (N)", ".2f"),
-                           ("CD_induced", "Induced CD", ".6f"), ("drag_est_N", "Drag (N)", ".3f"),
-                           ("LD_est", "L/D", ".2f"))
-                lines += ["", f"{subsection} Angle-of-attack sweep", "",
-                          files(folder, ("Lift, pitching moment and drag by angle of attack", "polar.png")), "",
-                          *results_table(((f"{float(row['alpha_deg']):g}", row) for row in sweep), "AoA (°)", columns),
-                          "", files(folder, ("Sweep CSV", "polar.csv"),
-                                    ("Cruise strip loads", f"{grid}/cruise-strips.txt"))]
-                if any(not row.get("drag_est_N") for row in sweep):
-                    lines += ["", "Dashes in drag and L/D indicate a gap in section-polar coverage."]
+                appendix += ["", *markdown_table(("Finest lattice", "Value"), stability)]
+            appendix += ["", ("Pitch moments use the supplied CG." if config.get("avl_cg_m") is not None else
+                              "Pitch moments use a provisional reference. Static margin requires the installed CG.")]
 
             components = (("CD_induced", "Induced"), ("CD_profile", "Wing profile"), ("CD_body_est", "Body"),
                           ("CD_other_est", "Other wetted surfaces"), ("CD_est", "Total"))
-            lines += ["", f"{subsection} Cruise drag breakdown", "",
-                      *markdown_table(("Component", "CD"), ((label, metric(best.get(key), ".6f"))
-                                                            for key, label in components)), ""]
-            lines += ["The attached-flow estimate omits separation, junction pressure drag, and propulsion effects.",
-                      "", files(folder, ("Drag inputs", "drag_assumptions.json"), ("Section polars", "section_polars.csv"),
-                                ("Section calibration", "section_calibration.csv"),
-                                ("Section drag comparison", "xfoil_comparison.csv"))]
+            appendix += ["", f"{subsection} Cruise drag breakdown", "",
+                         *markdown_table(("Component", "CD"), ((label, metric(best.get(key), ".6f"))
+                                                               for key, label in components)), "",
+                         "The attached-flow estimate omits separation, junction pressure drag, and propulsion effects."]
+            drag_inputs = read_metadata(folder / "drag_assumptions.json")
+            areas = [(label, metric(drag_inputs[key], ".5f")) for key, label in (
+                ("wing_wetted_m2", "Wing"), ("body_wetted_m2", "Body"), ("other_wetted_m2", "Other"),
+            ) if key in drag_inputs]
+            if areas:
+                appendix += ["", *markdown_table(("Wetted surface", "Area (m²)"), areas)]
 
-        lines += ["", f"{subsection} CAD fit", ""]
+        appendix += ["", f"{subsection} CAD reference data", ""]
         entries = [(label, metric(refs[key], spec)) for key, label, spec in (
             ("span_m", "Span (m)", ".3f"), ("area_m2", "Reference area (m²)", ".5f"),
             ("mac_m", "Reference chord (m)", ".5f"), ("fit_difference_pct", "Planform difference (%)", ".3f"),
             ("source_triangles", "Fitting mesh triangles", ",.0f"),
             ("tail_cant_deg", "V-tail cant (°)", ".2f"),
+            ("mach", "Mach number", ".4f"), ("q_pa", "Dynamic pressure (Pa)", ".3f"),
         ) if key in refs]
         if moment := refs.get("moment_xyz_m"):
             entries.append(("Moment reference X, Y, Z (m)", ", ".join(metric(value, ".4f") for value in moment)))
-        lines += [*markdown_table(("Reference", "Value"), entries), "",
-                  files(folder, ("Fitted sections", "fitted_sections.csv"), ("Reference inputs", "references.json"),
-                        ("Planform fit", "planform_fit.png")), ""]
-        if not cruises:
-            lines += [files(folder, ("AVL geometry", "airframe-medium.avl"))]
+        appendix.extend(markdown_table(("Reference", "Value"), entries))
 
-        profiles = read_table(folder / "airfoil_comparison.csv")
-        if profiles:
-            columns = (("cad_thickness_pct", "STEP thickness"), ("nominal_thickness_pct", "Nominal thickness"),
-                       ("camber_rms_vs_nominal_pct_chord", "Camber RMS vs. nominal"),
-                       ("camber_rms_vs_earlier_pct_chord", "Camber RMS vs. earlier CAD"))
-            ranges = []
-            for key, label in columns:
-                values = [float(row[key]) for row in profiles if row.get(key)]
-                if values:
-                    digits = ".4f" if max(values) < .1 else ".2f"
-                    low, high = format(min(values), digits), format(max(values), digits)
-                    ranges.append((label, low if low == high else f"{low}–{high}"))
-            lines += ["", f"{subsection} Airfoil comparison", "",
-                      files(folder, ("Extracted CAD section and nominal airfoil", "airfoil_comparison.png")), "",
-                      *markdown_table(("Measured across extracted stations", "% of chord"), ranges), "",
-                      files(folder, ("Section comparison CSV", "airfoil_comparison.csv"))]
+        if cruises:
+            sweep = read_table(folder / "polar.csv")
+            if sweep:
+                columns = (("CL", "CL", ".5f"), ("Cm", "Cm", "+.5f"), ("lift_N", "Lift (N)", ".2f"),
+                           ("CD_induced", "Induced CD", ".6f"), ("drag_est_N", "Drag (N)", ".3f"),
+                           ("LD_est", "L/D", ".2f"))
+                appendix += ["", f"{subsection} Angle-of-attack sweep data", "",
+                             *results_table(((f"{float(row['alpha_deg']):g}", row) for row in sweep), "AoA (°)", columns)]
+                if any(not row.get("drag_est_N") for row in sweep):
+                    appendix += ["", "Dashes in drag and L/D indicate a gap in section-polar coverage."]
+
+        appendix.extend(fitted_data(folder, subsection))
 
         projections = read_table(folder / "projection_comparison.csv")
         if projections:
             differences = {}
             for row in projections:
                 differences.setdefault(row["comparison"], {})[row["view"]] = row["difference_pct"]
-            lines += ["", f"{subsection} Projection checks", "",
-                      files(folder, ("Top and side silhouette overlays", "projection_comparison.png")), "",
-                      *results_table(differences.items(), "Compared geometry", (
-                          ("top", "Top Δ (%)", ".5g"), ("side", "Side Δ (%)", ".5g"),
-                      )), "", files(folder, ("Projection CSV", "projection_comparison.csv"))]
+            appendix += ["", f"{subsection} Projection check data", "",
+                         *results_table(differences.items(), "Compared geometry", (
+                             ("top", "Top Δ (%)", ".5g"), ("side", "Side Δ (%)", ".5g"),
+                         ))]
     if failures:
         lines += ["", f"{heading} Incomplete AVL cases", "", *(f"- {message}" for message in failures)]
+    if appendix:
+        lines += ["", f"{heading} Appendix", "", "Supporting data for the AVL analysis.", *appendix]
+        if avl_data_files(cases.values()):
+            lines += ["", f"{heading}# Full-resolution datasets", "",
+                      "Open the PDF attachment panel for the original datasets, including full section polars and strip loads when available."]
     return "\n".join(lines).strip() + "\n"
 
 
@@ -211,12 +263,13 @@ def regenerate_avl_report(directory):
     if manifest.get("models") and avl != case_paths[0]:
         cases = {model["name"]: avl / model_tag(i, Path(model["path"]))
                  for i, model in enumerate(manifest["models"], 1)}
+    run_settings = settings
     if not settings:
         settings_path = case_paths[0] / "references.json"
         settings = read_metadata(settings_path)
     md, pdf = directory / "REPORT.md", directory / "REPORT.pdf"
-    rows = [avl_summary(name, path, settings) for name, path in cases.items()]
-    header = summary_header(rows, settings, md, settings_path, aerodynamic=not settings.get("geometry_only"))
+    rows = [avl_summary(name, path, run_settings) for name, path in cases.items()]
+    header = summary_header(rows, settings, md, None)
     step_names = {name for name in cases if Path(name).suffix.lower() in (".step", ".stp")}
     header.extend(tools_section(avl_tools(cases, step_names)))
     failures = manifest.get("stages", {}).get("avl", {}).get("failure_count", 0)
@@ -233,7 +286,7 @@ def regenerate_avl_report(directory):
         draft_pdf = draft_md.with_suffix(".pdf")
     try:
         draft_md.write_text(contents, encoding="utf-8")
-        render_pdf(draft_md, draft_pdf)
+        render_pdf(draft_md, draft_pdf, attachments=avl_data_files(cases.values()))
         draft_pdf.replace(pdf)
         draft_md.replace(md)
     finally:

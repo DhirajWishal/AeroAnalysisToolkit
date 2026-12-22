@@ -184,4 +184,4 @@ def organize_sections(nodes):
             tessellation.append(section)
         else:
             topics.append(section)
-    return [section for section in topics + tessellation if section.nodes or section.data]
+    return [section for section in topics + tessellation if section.nodes or section.data or section.level == "h1"]
