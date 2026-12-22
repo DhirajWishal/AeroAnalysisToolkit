@@ -86,6 +86,7 @@ def avl_data_files(folders):
             "references.json", "drag_assumptions.json", "cruise_sensitivity.csv", "polar.csv",
             "fitted_sections.csv", "section_calibration.csv", "section_polars.csv",
             "xfoil_comparison.csv", "airfoil_comparison.csv", "projection_comparison.csv",
+            "planform_fits.csv",
         )]
         if cruises := cruise_rows(folder):
             grid = folder / cruises[-1]["grid"]
@@ -159,11 +160,18 @@ def avl_details(cases, destination, config, failures=(), level=2):
         if cruises:
             best = cruises[-1]
             grid = best["grid"]
-            columns = (("vortices", "Vortices", ",.0f"), ("alpha_deg", "AoA (°)", ".3f"),
+            columns = (("vortices", "Vortices", ",.0f"), ("fit_difference_pct", "Planform difference (%)", ".3f"),
+                       ("alpha_deg", "AoA (°)", ".3f"),
                        ("CL", "CL", ".5f"), ("Cm", "Cm", "+.5f"), ("CD_induced", "Induced CD", ".6f"),
                        ("drag_est_N", "Drag (N)", ".3f"), ("LD_est", "L/D", ".2f"))
+            lattice_rows = [(row["grid"], {"fit_difference_pct": refs.get("fit_difference_pct"), **row})
+                            for row in cruises]
             appendix += ["", f"{subsection} Lattice and stability", "",
-                         *results_table(((row["grid"], row) for row in cruises), "Lattice", columns)]
+                         *results_table(lattice_rows, "Lattice", columns)]
+            if fits := read_table(folder / "planform_fits.csv"):
+                limits = ", ".join(f"{row['grid']} < {float(row['fit_limit_pct']):g}%" for row in fits)
+                appendix += ["", f"Planform acceptance limits are {limits}. The percentage measures the area present "
+                             "in only one of the fitted and CAD top-view outlines, divided by CAD planform area."]
             stability = [(label, metric(best[key], spec)) for key, label, spec in (
                 ("CLa_per_rad", "dCL/dα (1/rad)", "+.3f"), ("Cma_per_rad", "dCm/dα (1/rad)", "+.3f"),
                 ("Xnp_m", "Neutral point aft of nose (m)", ".3f"),

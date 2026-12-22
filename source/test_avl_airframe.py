@@ -7,9 +7,28 @@ from unittest.mock import patch
 
 import aerosandbox as asb
 import numpy as np
+from shapely.geometry import box
 
-from .avl_airframe import attached_polar, calibrate_section, profile_drag, profile_polars, run_grid, write_airframe
+from .avl_airframe import (PlanformFit, attached_polar, calibrate_section, profile_drag, profile_polars,
+                           qualify_planform_fits, run_grid, write_airframe)
 from .screening import ROOT
+
+
+class PlanformQualificationTest(unittest.TestCase):
+    def test_ultra_fine_requires_strictly_less_than_half_percent_difference(self):
+        reference = box(0, 0, 100, 1)
+        fits = {grid: PlanformFit((), np.empty((0, 3)), box(0, 0, end, 1)) for grid, end in (
+            ("coarse", 92), ("medium", 96), ("fine", 99.2), ("ultra-fine", 99.5),
+        )}
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            with self.assertRaisesRegex(ValueError, r"ultra-fine.*0\.5000%"):
+                qualify_planform_fits(folder, reference, fits)
+            self.assertIn("ultra-fine,0.5,0.5,False", (folder / "planform_fits.csv").read_text())
+            fits["ultra-fine"] = PlanformFit((), np.empty((0, 3)), box(0, 0, 99.6, 1))
+            result = qualify_planform_fits(folder, reference, fits)
+        self.assertEqual(tuple(result), ("coarse", "medium", "fine", "ultra-fine"))
+        self.assertAlmostEqual(result["ultra-fine"], 0.4)
 
 
 def polar_rows(solver, angles):

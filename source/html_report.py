@@ -167,7 +167,7 @@ def mesh_layer(path, settings, mode, origin=None):
         return layer_data(vertices, [mesh.faces])
     if suffix == ".avl":
         return layer_data(*avl_panels(path))
-    if path.name == "fuselage.dat":
+    if path.name == "fuselage.dat" or path.match("fuselage-*.dat"):
         return layer_data(*fuselage_surface(path))
     return layer_data(*read_polygons(path))
 
@@ -201,7 +201,8 @@ def collect_geometry(out, cases, settings, put):
                 layers.append(dict(label=f"{path.parent.name} / Wake attachments", href=report_link(path, out),
                                    lines=list(curves.values()), kind="lines"))
                 continue
-            if path.suffix.lower() not in {".stl", ".obj", ".tri", ".vspgeom", ".avl"} and path.name != "fuselage.dat":
+            is_fuselage = path.name == "fuselage.dat" or path.match("fuselage-*.dat")
+            if path.suffix.lower() not in {".stl", ".obj", ".tri", ".vspgeom", ".avl"} and not is_fuselage:
                 continue
             if path.suffix == ".tri" and path.with_suffix(".stl").is_file():
                 continue  # Cart3D and STL serialize the same triangle mesh.
@@ -226,8 +227,10 @@ def collect_geometry(out, cases, settings, put):
                 continue
             label = {
                 "cad-body.stl": "CAD surface", "fitted-airframe.stl": "OpenVSP surface",
-                "wing.vspgeom": "VSPAERO panels", "fuselage.dat": "Equivalent-area fuselage",
+                "wing.vspgeom": "VSPAERO panels",
             }.get(path.name, path.stem.replace("-", " ").replace("_", " "))
+            if is_fuselage:
+                label = "Equivalent-area fuselage"
             if path.parent != folder:
                 label = f"{path.parent.relative_to(folder).as_posix()} / {label}"
             if path == input_mesh:

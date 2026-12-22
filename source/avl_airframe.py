@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import numpy as np
+from shapely.geometry.base import BaseGeometry
 from aerosandbox.aerodynamics.aero_3D.aero_buildup_submodels.fuselage_aerodynamics_utilities import (
     fuselage_form_factor,
 )
@@ -19,11 +20,13 @@ from .avl_geometry import fit_outline, fit_avl_airframe
 from .full_airframe import plot_planform, projected_planform
 from .geometry import body_transform
 from .screening import model_tag, plt, write_csv
+from .step_mesh_quality import MESH_LEVELS
 from .viewer_geometry import save_sections
 
 
 GRIDS = {"coarse": (4, (24, 10, 8), 16), "medium": (6, (40, 16, 12), 24),
-         "fine": (8, (60, 24, 16), 36)}
+         "fine": (8, (60, 24, 16), 36), "ultra-fine": (9, (76, 30, 22), 48)}
+PLANFORM_LIMITS = {**MESH_LEVELS, "ultra-fine": 0.5}
 NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?"
 SECTION_ALPHA_STEP = 0.25
 NEURALFOIL_MODEL = "xxxlarge"
@@ -42,8 +45,16 @@ class SectionPolar:
     neuralfoil_backup: np.ndarray | None = None
 
 
-def write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles=None):
+@dataclass(frozen=True)
+class PlanformFit:
+    surfaces: tuple
+    body: np.ndarray
+    outline: BaseGeometry
+
+
+def write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles=None, *, separate_files=False):
     chord_count, span_counts, body_count = GRIDS[grid]
+    prefix = f"{grid}-" if separate_files else ""
     lines = ["Airframe CAD fit", f"{mach:.9g}", "0 0 0",
              "{area_m2:.9g} {mac_m:.9g} {span_m:.9g}".format(**refs),
              " ".join(f"{p:.9g}" for p in refs["moment_xyz_m"]), "0"]
@@ -64,7 +75,7 @@ def write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles=Non
                 numbers.extend((strips[j], 0))
             lines.extend(["SECTION", " ".join(f"{v:.9g}" for v in numbers)])
             if index != 2:
-                foil = foil_folder / f"surface-{index}-station-{j:02d}.dat"
+                foil = foil_folder / f"{prefix}surface-{index}-station-{j:02d}.dat"
                 coordinates = station.airfoil.coordinates.copy()
                 if polar:
                     x = coordinates[:, 0]
@@ -76,10 +87,11 @@ def write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles=Non
             if index == 1 and hinge is not None:
                 lines.extend(["CONTROL", f"elevator 1 {hinge:.9g} 0 0 0 1"])
     x, z, radius = body.T
-    np.savetxt(folder / "fuselage.dat",
+    body_file = f"fuselage-{grid}.dat" if separate_files else "fuselage.dat"
+    np.savetxt(folder / body_file,
                np.column_stack((np.r_[x[::-1], x[1:]], np.r_[(z + radius)[::-1], (z - radius)[1:]])),
                fmt="%.9g", header="CAD equivalent-area fuselage", comments="")
-    lines.extend(["", "BODY", "Fuselage", f"{body_count} 1", "BFILE", "fuselage.dat"])
+    lines.extend(["", "BODY", "Fuselage", f"{body_count} 1", "BFILE", body_file])
     model = folder / f"airframe-{grid}.avl"
     model.write_text("\n".join(lines) + "\n", encoding="ascii")
     return model
@@ -343,7 +355,38 @@ def xfoil_comparison(polars, strips, profiles):
     return comparisons
 
 
-def analyze(model, folder, config, args):
+def section_rows(surfaces):
+    return [dict(surface=surface.name, x_m=x, y_m=y, z_m=z, chord_m=station.chord, twist_deg=station.twist)
+            for surface in surfaces for station in surface.xsecs for x, y, z in [station.xyz_le]]
+
+
+def qualify_planform_fits(folder, planform, fits):
+    if set(fits) != set(PLANFORM_LIMITS):
+        raise ValueError("AVL planform qualification requires coarse, medium, fine, and ultra-fine fits")
+    if not np.isfinite(planform.area) or planform.area <= 0:
+        raise ValueError("The CAD planform must have finite positive area")
+    rows = []
+    for grid, limit in PLANFORM_LIMITS.items():
+        outline = fits[grid].outline
+        difference = 100 * planform.symmetric_difference(outline).area / planform.area
+        passed = bool(outline.area > 0 and np.isfinite(difference) and difference < limit)
+        rows.append(dict(grid=grid, fit_difference_pct=difference, fit_limit_pct=limit, passed=passed))
+    write_csv(folder / "planform_fits.csv", rows)
+    for row in rows:
+        if not row["passed"]:
+            raise ValueError(f"{row['grid']} planform difference of {row['fit_difference_pct']:.4f}% "
+                             f"did not meet its strict {row['fit_limit_pct']:g}% limit")
+    return {row["grid"]: row["fit_difference_pct"] for row in rows}
+
+
+def remap_profiles(original, fitted, profiles):
+    by_station = {id(s): profiles[wing.name][i] for wing in original if wing.name in profiles
+                  for i, s in enumerate(wing.xsecs) if i in profiles[wing.name]}
+    return {wing.name: {i: by_station[id(s)] for i, s in enumerate(wing.xsecs) if id(s) in by_station}
+            for wing in fitted if wing.name in profiles}
+
+
+def analyze(model, folder, config, args, *, build_planform_fits=None):
     folder.mkdir()
     preset = config["avl_cad_fits"][model.stem]
     actual = body_transform(config["forward_axis"], config["up_axis"])
@@ -353,22 +396,29 @@ def analyze(model, folder, config, args):
                       step_angular_deflection_rad=config["step_angular_deflection_rad"] * 0.75)
     mesh, surfaces, body, info = fit_avl_airframe(model, fit_config, preset)
     mesh.export(folder / "cad-body.stl")
-    save_sections(folder, surfaces)
     planform = projected_planform(mesh)
-    fitted = fit_outline(surfaces, body)
-    plot_planform(folder, planform, fitted)
+    if build_planform_fits is None:
+        grids = ("medium",) if args.skip_refinement or args.geometry_only else tuple(MESH_LEVELS)
+        fitted = fit_outline(surfaces, body)
+        fits = {grid: PlanformFit(surfaces, body, fitted) for grid in grids}
+        differences = {grid: 100 * planform.symmetric_difference(fitted).area / planform.area for grid in grids}
+    else:
+        grids = tuple(PLANFORM_LIMITS)
+        fits = build_planform_fits(mesh, surfaces, body, info)
+        differences = qualify_planform_fits(folder, planform, fits)
+        write_csv(folder / "calibration_sections.csv", section_rows(surfaces))
+    finest = fits[grids[-1]]
+    save_sections(folder, finest.surfaces)
+    plot_planform(folder, planform, finest.outline)
     span = float(mesh.extents[1])
     area = planform.area
     moment = config["avl_cg_m"] or [float(mesh.extents[0] / 4), 0, float(mesh.bounds[:, 2].mean())]
     if config["avl_cg_m"] is not None and not np.all((mesh.bounds[0] <= moment) & (moment <= mesh.bounds[1])):
         raise ValueError("AVL CG is outside the CAD bounds in body coordinates")
     refs = dict(area_m2=area, span_m=span, mac_m=area / span, moment_xyz_m=moment,
-                wetted_m2=float(mesh.area), fit_difference_pct=100 * planform.symmetric_difference(fitted).area / area,
+                wetted_m2=float(mesh.area), fit_difference_pct=differences[grids[-1]],
                 **info)
-    write_csv(folder / "fitted_sections.csv", [
-        dict(surface=surface.name, x_m=x, y_m=y, z_m=z, chord_m=station.chord, twist_deg=station.twist)
-        for surface in surfaces for station in surface.xsecs for x, y, z in [station.xyz_le]
-    ])
+    write_csv(folder / "fitted_sections.csv", section_rows(finest.surfaces))
     speed = config["speed_m_s"]
     atmosphere = conditions(config)
     mach = speed / float(atmosphere.speed_of_sound())
@@ -376,10 +426,12 @@ def analyze(model, folder, config, args):
     q_area = 0.5 * float(atmosphere.density()) * speed**2 * area
     target = config["mass_kg"] * 9.80665 / q_area
     hinge = config["avl_elevator_hinge"]
-    grids = ("medium",) if args.skip_refinement or args.geometry_only else GRIDS
     (folder / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
     if args.geometry_only:
-        write_airframe(folder, "medium", surfaces, body, refs, mach, hinge)
+        for grid in grids:
+            fit = fits[grid]
+            write_airframe(folder, grid, fit.surfaces, fit.body, refs, mach, hinge,
+                           separate_files=build_planform_fits is not None)
         return refs, target, {}, []
     if not config["avl_executable"]:
         raise ValueError("Configure avl_executable to run AVL")
@@ -390,18 +442,22 @@ def analyze(model, folder, config, args):
         raise ValueError("AVL section calibration requires subsonic flow")
     xfoil_path = Path(config["xfoil"]) if config["xfoil"] else None
     xfoil = xfoil_path if xfoil_path and xfoil_path.is_file() and not args.skip_xfoil else None
-    profiles, section_rows, calibration = profile_polars(surfaces, config, folder, xfoil, mach, args.jobs)
+    profiles, section_polars, calibration = profile_polars(surfaces, config, folder, xfoil, mach, args.jobs)
     refs["section_solver_counts"] = {solver: sum(row["solver"] == solver for row in calibration)
                                      for solver in ("XFOIL", "NeuralFoil")}
     (folder / "references.json").write_text(json.dumps(refs, indent=2) + "\n", encoding="utf-8")
-    models = {grid: write_airframe(folder, grid, surfaces, body, refs, mach, hinge, profiles) for grid in grids}
-    drag = body_drag(mesh, surfaces, body, refs, speed, viscosity)
+    drag = body_drag(mesh, finest.surfaces, finest.body, refs, speed, viscosity)
     (folder / "drag_assumptions.json").write_text(json.dumps(drag, indent=2) + "\n", encoding="utf-8")
     all_cases, comparison = {}, []
-    for grid, avl_model in models.items():
-        angles = config["alpha_deg"] if grid == list(models)[-1] else ()
+    for grid in grids:
+        fit = fits[grid]
+        grid_profiles = remap_profiles(surfaces, fit.surfaces, profiles) if build_planform_fits else profiles
+        avl_model = write_airframe(folder, grid, fit.surfaces, fit.body, refs, mach, hinge, grid_profiles,
+                                  separate_files=build_planform_fits is not None)
+        angles = config["alpha_deg"] if grid == grids[-1] else ()
         cases = run_grid(exe, folder, avl_model, grid, angles, target, hinge is not None)
-        rows = [evaluate(name, total, strips, profiles, drag, refs, q_area, info["root_y_m"])
+        rows = [dict(evaluate(name, total, strips, grid_profiles, drag, refs, q_area, info["root_y_m"]),
+                     vortices=total.get("Vortices"), fit_difference_pct=differences[grid])
                 for name, total, strips in cases]
         for row in rows:
             if row["case"] in ("cruise", "trim") and abs(row["CL"] - target) > 0.0001:
@@ -409,15 +465,15 @@ def analyze(model, folder, config, args):
             if row["case"] == "trim" and (row["elevator_deg"] is None or abs(row["Cm"]) > 0.0001):
                 raise ValueError(f"AVL did not reach the pitching-moment constraint on the {grid} grid")
         all_cases[grid] = rows
-        if grid == list(models)[-1]:
+        if grid == grids[-1]:
             strips = next(strips for name, _, strips in cases if name == "cruise")
-            comparison = xfoil_comparison(section_rows, strips, profiles)
+            comparison = xfoil_comparison(section_polars, strips, profiles)
         cruise = next(row for row in rows if row["case"] == "cruise")
         print(f"{model.name} AVL {grid}: {cruise['alpha_deg']:.3f} deg, CL {cruise['CL']:.4f}, Cm {cruise['Cm']:+.4f}",
               file=sys.stderr, flush=True)
     write_csv(folder / "cruise_sensitivity.csv", [dict(grid=grid, **row) for grid, rows in all_cases.items()
                                                   for row in rows if row["case"] in ("cruise", "trim")])
-    sweep = [row for row in all_cases[list(all_cases)[-1]] if row["case"].startswith("alpha-")]
+    sweep = [row for row in all_cases[grids[-1]] if row["case"].startswith("alpha-")]
     write_csv(folder / "polar.csv", sweep)
     write_csv(folder / "xfoil_comparison.csv", comparison)
     plot_results(folder, sweep, target)
